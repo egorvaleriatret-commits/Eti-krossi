@@ -1,0 +1,4424 @@
+-- DEMIAWARE: MOVEMENT HUD v5 = HUD v4 + Recorder v10 + edgebug edge glow / particles + welcome
+-- wave/bar speed styles, layout editor mode (menu switches to editor), layout slots,
+-- left/right of crosshair layouts, 3D landing marker with diagnostics, extra visuals.
+-- Comments are ASCII on purpose.
+
+local S = { lp_alive = 0, llx = nil, llz = nil, last_src = 0, layout_loaded = 0 }
+local C = {}
+local ST = {}               -- remembered control values (survives ui.clear)
+
+
+-- ---------- authorship protection ----------
+-- The credit text is stored as byte tables (two differently encoded copies) + a checksum, drawn from the
+-- decoded bytes, and verified at load, in tick and in draw. If the credits are edited / replaced / the
+-- drawing is removed, the script locks itself and shows a warning. (A determined person can still
+-- rewrite the code - this only stops casual "rename and repost".)
+local CR = { bad = false, chk = 0, dn = 0, tn = 0, last_dn = 0, last_tn = 0 }
+do
+  local A = { 64, 100, 101, 109, 105, 97, 110, 116, 101, 108, 32, 97, 110, 100, 32, 64, 69, 110, 100, 101, 114, 118, 97, 115, 121, 97, 55, 54, 52 }
+  local B = { 67, 103, 104, 112, 108, 100, 113, 119, 104, 111, 35, 100, 113, 103, 35, 67, 72, 113, 103, 104, 117, 121, 100, 118, 124, 100, 58, 57, 55 }
+  local K = 1317986091
+  local function hash(t, off)
+    local h = 0
+    for i = 1, #t do h = (h * 131 + (t[i] + off) * (i + 7)) % 2147483647 end
+    return h
+  end
+  function CR.text() return string.char((table.unpack or unpack)(A)) end
+  function CR.verify(now)
+    if CR.bad then return false end
+    if now - CR.chk < 1.5 and CR.chk ~= 0 then return true end
+    CR.chk = now
+    local ok = (#A == #B) and hash(A, 0) == K and hash(B, -3) == K
+    -- credit drawing removed from the draw loop: many ticks passed but the credit was never drawn
+    if ok and CR.tn - CR.last_tn > 600 then
+      if CR.dn == CR.last_dn then ok = false end
+      CR.last_tn, CR.last_dn = CR.tn, CR.dn
+    end
+    if not ok then
+      CR.bad = true
+      print("DEMIAWARE: credits were modified - script locked")
+      cheat.notify("Credits modified - script locked")
+    end
+    return ok
+  end
+end
+
+-- ---------- draw budget (engine keeps only 512 commands per frame) ----------
+-- HUD + recorder trail + eb effects + loading animation share one list. Every draw.* call is
+-- counted here; when the budget is spent further calls are dropped instead of being cut off
+-- at random by the engine. Decorative parts (particles, recorder trail) draw LAST and only
+-- use what is left, so numbers / labels of the HUD are never starved.
+local DB = { used = 0, cap = 508 }      -- 508 + 4 reserved for the on-screen diagnostics
+local draw = (function()
+  local real = draw
+  local w = setmetatable({}, {
+    __index = real,
+    __pairs = function() return pairs(real) end,   -- font_discover / "draw API" dump still see real names
+  })
+  for _, n in ipairs({ "text", "rect", "line", "circle" }) do
+    local f = real[n]
+    w[n] = function(...)
+      if DB.used >= DB.cap then return end
+      DB.used = DB.used + 1
+      return f(...)
+    end
+  end
+  return w
+end)()
+
+-- ---------- control wrappers (remember values so ui.clear() does not reset them) ----------
+local function cb(k, l, d)
+  local v = ui.checkbox(k, l, (ST[k] == nil) and d or ST[k]); ST[k] = v; return v
+end
+local function sl(k, l, a, b, d)
+  local v = ui.slider(k, l, a, b, (ST[k] == nil) and d or ST[k]); ST[k] = v; return v
+end
+local function co(k, l, items, d)
+  local v = ui.combo(k, l, items, (ST[k] == nil) and d or ST[k]); ST[k] = v; return v
+end
+
+local REC = {
+  tick = function() end, draw = function() end, playing = function() return false end,
+  reset_sig = function() end,
+  menu = function() ui.label("recerr", "Рекордер не загрузился - см. красную надпись на экране") end,
+}
+local rec_ok, rec_e = pcall(function()
+-- ---------- лимиты ----------
+local MAX_POINTS   = 20000  -- максимум точек в слоте
+local MAX_SEGMENTS = 250    -- максимум линий пути за кадр (лимит draw = 512 команд)
+local NUM_SLOTS    = 10
+
+local SLOT_NAMES = {}
+for i = 1, NUM_SLOTS do SLOT_NAMES[i] = "Слот " .. i end
+
+-- ---------- слоты ----------
+local slots = {}
+local function new_slot()
+    return { T = {}, X = {}, Y = {}, Z = {}, YAW = {}, PIT = {}, n = 0, fin = false, up = 3, sgn = 1 }
+end
+for i = 1, NUM_SLOTS do slots[i] = new_slot() end
+
+-- ---------- состояние ----------
+local state = "idle"        -- idle / recording / playing
+local cur = 1               -- выбранный слот (для всего: запись, повтор, телепорт)
+local rec_slot, play_slot = 1, 1
+local rec_start = 0
+local last_t, last_x, last_y, last_z = 0, 0, 0, 0
+local play_start, play_idx, last_tp = 0, 1, 0
+local play_t, play_x, play_y, play_z = 0, nil, nil, nil
+
+-- оценка задержки телепорта
+local sent = {}
+local lag_est = 0
+
+-- настройки по умолчанию (значения до первого построения меню)
+local S = {
+    ready = true,
+    ov_on = true, ov_ru = false, ov_scale = 1.4, ov_x = 24, ov_y = 70,
+    chain = false, loop = false, play_angles = true, speed = 1, auto_lag = true, lead_ms = 40,
+    smooth = 3, strafe_keep = 100, step = 0.05, tp_ms = 0,
+    show_all = true, show_line = true, show_dot = true,
+    l_thick = 1.6, l_prec = 0.3, l_detail = 400, l_r = 80, l_g = 170, l_b = 255, l_a = 200, z_off = 0,
+}
+local vals = setmetatable({}, { __index = function(_, k) return ST["r_" .. k] end,
+    __newindex = function(_, k, v) ST["r_" .. k] = v end })   -- значения рекордера хранятся с префиксом r_
+local collapsed = false
+local built_state = nil
+
+-- экран загрузки
+local LOAD_DUR = 6.0            -- секунд до 100% (= TL сцены)
+local loaded = false            -- функционал открыт только после 100%
+local ld_start = nil            -- время старта анимации (первый кадр)
+local ld_done = nil             -- время, когда дошли до 100%
+local ld_pct = 0
+
+-- выключение рекордера (экран прощания)
+local powered = true
+local sd_start = nil
+
+-- монотонные часы для анимаций: время никогда не идёт назад
+-- (скачки cheat.time() туда-сюда выглядели как мерцание)
+local mono_t = 0
+local function now_t()
+    local r = cheat.time()
+    if r > mono_t then mono_t = r end
+    return mono_t
+end
+
+-- ============================================================
+--  Movement HUD: скорость
+-- ============================================================
+local M = {}
+
+-- ---------- описание всех настроек скорости ----------
+-- Из этого списка строятся и значения по умолчанию, и меню, и пресеты.
+-- Страницы меню: 2 основное, 3 шрифт и стиль, 4 цвета, 5 фон и полоска, 6 доп. строки, 7 поведение.
+local SPEC, FKEY = {}, {}
+local function reg(p, f, t_, l, d, mn, mx, items, k)
+    SPEC[#SPEC + 1] = { p = p, f = f, t = t_, l = l, d = d, mn = mn, mx = mx, items = items, k = k or f }
+    FKEY[f] = k or f
+    M[f] = d
+end
+local function Chk(p, f, l, d, k) reg(p, f, "chk", l, d, nil, nil, nil, k) end
+local function Sld(p, f, l, mn, mx, d, k) reg(p, f, "sld", l, d, mn, mx, nil, k) end
+local function Cmb(p, f, l, items, d, k) reg(p, f, "cmb", l, d, nil, nil, items, k) end
+
+local FORMATS = { "Только число (485)", "Число и скобки (485 (250))", "Число | предел (485 | 250)",
+                  "Число / предел (485 / 250)", "Число и прирост (485 (+235))" }
+local SUFFIXES = { "Нет", "u/s", "ups", "km/h", "speed" }
+local ANCHORS = { "Центр экрана", "Верх по центру", "Низ по центру", "Лево-верх", "Право-верх", "Лево-низ", "Право-низ" }
+local FONT_STYLES = { "Тень (Clarity)", "Жирная обводка", "Неон", "Чистый",
+                      "Глубокая тень", "Цветной контур", "Сильное свечение", "Рельеф" }
+local FONTS = { "По умолчанию (чита)", "Arial", "Verdana", "Tahoma", "Consolas", "Segoe UI",
+                "Impact", "Courier New", "Trebuchet MS", "Calibri", "Georgia" }
+local COL_MODES = { "Один цвет", "По скорости (градиент)", "Земля / воздух / падение",
+                    "Радуга", "Относительно пика", "По ускорению" }
+local OL_MODES = { "Чёрный", "Цвет текста", "Свой цвет" }
+
+-- 2. Основное
+Chk(2, "on",          "Включить второй спидометр рекордера", false, "mv_on")
+Chk(2, "sp_on",       "Показывать скорость", true)
+Cmb(2, "vel_mode",    "Формат", FORMATS, 2)
+Cmb(2, "sp_suffix",   "Суффикс после числа", SUFFIXES, 1)
+Cmb(2, "sp_anchor",   "Привязка к экрану", ANCHORS, 1)
+Sld(2, "sp_x",        "Позиция X (px)", -900, 900, 0)
+Sld(2, "sp_y",        "Позиция Y (px)", -700, 700, 110)
+Sld(2, "sp_size",     "Размер (%)", 30, 800, 170)
+Sld(2, "sp_alpha",    "Непрозрачность (%)", 5, 100, 100)
+Sld(2, "sp_cap_scale","Размер части в скобках (%)", 30, 150, 100)
+Sld(2, "sp_gap",      "Доп. отступ до скобок (px)", -20, 60, 0)
+Cmb(2, "land_shape",  "Маркер приземления", { "Выкл", "Круг", "Квадрат" }, 2)
+
+-- 3. Шрифт и стиль
+Cmb(3, "sp_font",     "Шрифт (если API чита умеет менять)", FONTS, 1)
+Chk(3, "sp_charmode", "Посимвольный вывод (интервалы / моно-цифры)", false)
+Sld(3, "sp_cw",       "Ширина символа (px при 100%) - и для компоновки", 4, 30, 9)
+Sld(3, "sp_space",    "Интервал между символами (px, посимвольный режим)", -5, 30, 0)
+Sld(3, "sp_bold",     "Жирность (px)", 0, 3, 0)
+Cmb(3, "sp_style",    "Стиль", FONT_STYLES, 1)
+Sld(3, "sp_sh_off",   "Тень: смещение (px)", 0, 8, 1.5)
+Sld(3, "sp_sh_a",     "Тень: непрозрачность (%)", 0, 100, 85)
+Sld(3, "sp_out_w",    "Обводка: толщина (px)", 0.5, 4, 1)
+Sld(3, "sp_glow",     "Свечение: сила (%)", 0, 100, 35)
+Cmb(3, "sp_ol_mode",  "Цвет обводки / свечения", OL_MODES, 1)
+Sld(3, "sp_ol_r",     "Свой цвет обводки: R", 0, 255, 0)
+Sld(3, "sp_ol_g",     "Свой цвет обводки: G", 0, 255, 0)
+Sld(3, "sp_ol_b",     "Свой цвет обводки: B", 0, 255, 0)
+
+-- 4. Цвета
+Cmb(4, "sp_col_mode", "Режим цвета", COL_MODES, 1)
+Sld(4, "sp_r",  "Цвет 1 (база): R", 0, 255, 245)
+Sld(4, "sp_g",  "Цвет 1 (база): G", 0, 255, 245)
+Sld(4, "sp_b",  "Цвет 1 (база): B", 0, 255, 245)
+Sld(4, "sp_r2", "Цвет 2 (рост / воздух): R", 0, 255, 65)
+Sld(4, "sp_g2", "Цвет 2 (рост / воздух): G", 0, 255, 255)
+Sld(4, "sp_b2", "Цвет 2 (рост / воздух): B", 0, 255, 115)
+Sld(4, "sp_r3", "Цвет 3 (спад / падение): R", 0, 255, 255)
+Sld(4, "sp_g3", "Цвет 3 (спад / падение): G", 0, 255, 80)
+Sld(4, "sp_b3", "Цвет 3 (спад / падение): B", 0, 255, 80)
+Sld(4, "sp_thr_lo",  "Градиент: цвет 1 до скорости", 0, 800, 250)
+Sld(4, "sp_thr_hi",  "Градиент: цвет 2 на скорости", 0, 1200, 400)
+Sld(4, "sp_thr_max", "Градиент: цвет 3 на скорости", 0, 2000, 600)
+Sld(4, "sp_rb_spd",  "Скорость переливания радуги", 0.05, 3, 0.5)
+Cmb(4, "sp_cap_mode","Цвет части в скобках", { "Как у числа", "Свой цвет" }, 1)
+Sld(4, "sp_cr", "Свой цвет скобок: R", 0, 255, 170)
+Sld(4, "sp_cg", "Свой цвет скобок: G", 0, 255, 170)
+Sld(4, "sp_cb", "Свой цвет скобок: B", 0, 255, 170)
+Sld(4, "sp_cap_a", "Прозрачность скобок (%)", 5, 100, 100)
+
+-- 5. Фон и полоска
+Chk(5, "sp_bg",       "Плашка под скоростью", false)
+Sld(5, "sp_bg_pad",   "Плашка: отступ (px)", 0, 40, 8)
+Sld(5, "sp_bg_round", "Плашка: скругление (px)", 0, 20, 4)
+Sld(5, "sp_bg_r",     "Плашка: R", 0, 255, 0)
+Sld(5, "sp_bg_g",     "Плашка: G", 0, 255, 0)
+Sld(5, "sp_bg_b",     "Плашка: B", 0, 255, 0)
+Sld(5, "sp_bg_a",     "Плашка: непрозрачность (%)", 0, 100, 55)
+Chk(5, "sp_bd",       "Рамка плашки", false)
+Sld(5, "sp_bd_w",     "Рамка: толщина (px)", 0.5, 4, 1)
+Sld(5, "sp_bd_r",     "Рамка: R", 0, 255, 255)
+Sld(5, "sp_bd_g",     "Рамка: G", 0, 255, 255)
+Sld(5, "sp_bd_b",     "Рамка: B", 0, 255, 255)
+Sld(5, "sp_bd_a",     "Рамка: непрозрачность (%)", 0, 100, 60)
+Chk(5, "sp_bar",      "Полоска скорости под числом", false)
+Sld(5, "sp_bar_w",    "Полоска: ширина (px)", 40, 500, 140)
+Sld(5, "sp_bar_h",    "Полоска: высота (px)", 1, 20, 4)
+Sld(5, "sp_bar_gap",  "Полоска: отступ от числа (px)", -20, 40, 6)
+Sld(5, "sp_bar_max",  "Полоска: скорость = 100%", 100, 1500, 400)
+Sld(5, "sp_bar_a",    "Полоска: непрозрачность (%)", 10, 100, 90)
+Chk(5, "sp_bar_bg",   "Полоска: тёмная подложка", true)
+Chk(5, "sp_bar_mark", "Полоска: метка предела на земле", true)
+
+-- 6. Доп. строки
+Chk(6, "sp_ex_peak",  "Строка: пик скорости", false)
+Chk(6, "sp_ex_acc",   "Строка: ускорение (ед/с)", false)
+Chk(6, "sp_ex_vy",    "Строка: вертикальная скорость", false)
+Chk(6, "sp_ex_to",    "Строка: скорость взлёта", false)
+Chk(6, "sp_ex_lbl",   "Подписи у строк (peak / acc / vy / takeoff)", true)
+Cmb(6, "sp_ex_pos",   "Где строки", { "Под числом", "Над числом" }, 1)
+Sld(6, "sp_ex_scale", "Размер строк (%)", 30, 200, 80)
+Sld(6, "sp_ex_gap",   "Интервал между строками (px)", 0, 40, 4)
+Sld(6, "sp_ex_a",     "Прозрачность строк (%)", 5, 100, 85)
+Sld(6, "sp_ex_r",     "Цвет строк: R", 0, 255, 200)
+Sld(6, "sp_ex_g",     "Цвет строк: G", 0, 255, 200)
+Sld(6, "sp_ex_b",     "Цвет строк: B", 0, 255, 200)
+Sld(6, "sp_peak_hold","Пик держится после приземления (с)", 0, 5, 1)
+
+-- 7. Поведение
+Cmb(7, "show_mode",   "Когда показывать", { "Всегда", "Только при движении" }, 1, "mv_show")
+Sld(7, "fade",        "Плавность появления (больше = быстрее)", 1, 20, 6, "mv_fade")
+Chk(7, "sp_air_only", "Показывать только в воздухе", false)
+Sld(7, "sp_min_show", "Скрывать, если скорость ниже", 0, 400, 0)
+Sld(7, "sp_smooth",   "Сглаживание числа (меньше = плавнее)", 0.05, 1, 0.35)
+Cmb(7, "sp_round",    "Округление числа", { "До 1", "До 5", "До 10" }, 1)
+Chk(7, "sp_gcap_on",  "Ограничивать скорость на земле", true)
+Sld(7, "sp_gcap",     "Предел скорости на земле", 100, 600, 250)
+Sld(7, "sp_pulse",    "Пульсация размера при наборе скорости (%)", 0, 100, 0)
+Sld(7, "sp_slide",    "Сдвиг при появлении / исчезновении (px)", 0, 60, 10)
+Sld(7, "spd_k",       "Калибровка 250 (с ножом)", 10, 200, 50)
+Sld(7, "jump_thr",    "Порог прыжка (vy) для скорости взлёта", 0.5, 8, 2.5)
+
+local function gcap_val() return (M.sp_gcap_on and M.sp_gcap) or 1e9 end
+
+local mv = {
+    px = nil, py = nil, pz = nil, pvy = 0, pt = 0,
+    vx = 0, vz = 0, vy = 0,
+    raw_spd = 0, vis_spd = 0, takeoff_spd = 0,
+    ground = true, w_ground = true, takeoff_y = 0,
+    apex_y = 0, fallen = false,
+    peak = 0, acc = 0, gtime = 0,
+    hud_a = 0, sp_a = 0, dlast = now_t(),
+    err = false,
+}
+
+local function mv_off()
+    mv.px = nil
+    mv.raw_spd, mv.vis_spd, mv.takeoff_spd = 0, 0, 0
+    mv.vx, mv.vz, mv.vy = 0, 0, 0
+    mv.peak, mv.acc, mv.gtime = 0, 0, 0
+end
+
+-- ---------- текст ----------
+local function mv_txt(x, y, str, r, g, b, a, sc, style)
+    if a <= 0 or type(str) ~= "string" then return end
+    if style == 1 then
+        draw.text(x + 1.5, y + 1.5, str, 0, 0, 0, math.floor(a * 0.85), sc, true)
+    elseif style == 2 then
+        local oa = math.floor(a * 0.75)
+        draw.text(x - 1, y, str, 0, 0, 0, oa, sc, true)
+        draw.text(x + 1, y, str, 0, 0, 0, oa, sc, true)
+        draw.text(x, y - 1, str, 0, 0, 0, oa, sc, true)
+        draw.text(x, y + 1, str, 0, 0, 0, oa, sc, true)
+    elseif style == 3 then
+        draw.text(x, y, str, r, g, b, math.floor(a * 0.35), sc + 0.12, true)
+        draw.text(x + 1, y + 1, str, 0, 0, 0, math.floor(a * 0.7), sc, true)
+    end
+    draw.text(x, y, str, r, g, b, a, sc, true)
+end
+
+-- ---------- физика скорости (tick) ----------
+local function mv_tick()
+    if not M.on or state == "playing" or not game.in_match() then
+        mv_off()
+        return
+    end
+    local lp = game.local_player()
+    if not lp or not lp.in_match then mv.px = nil return end
+
+    local now = cheat.time()
+    local dt = math.max(now - mv.pt, 0.001)
+    if dt > 0.1 then dt = 0.016 end
+
+    local x, y, z = lp.x or 0, lp.y or 0, lp.z or 0
+
+    if mv.px then
+        local dx, dz = x - mv.px, z - mv.pz
+        local dist = math.sqrt(dx * dx + dz * dz)
+        if dist > 20 then
+            mv.px, mv.py, mv.pz, mv.pt = x, y, z, now
+            return
+        end
+
+        mv.vx = mv.vx + ((dx / dt) - mv.vx) * 0.5
+        mv.vz = mv.vz + ((dz / dt) - mv.vz) * 0.5
+        local vy = (y - mv.py) / dt
+
+        mv.raw_spd = (lp.speed and lp.speed > 25) and lp.speed or ((dist / dt) * M.spd_k)
+        if mv.raw_spd < 1 then mv.raw_spd = 0 end
+        local old_vis = mv.vis_spd
+        mv.vis_spd = mv.vis_spd + (mv.raw_spd - mv.vis_spd) * M.sp_smooth
+        mv.acc = mv.acc + (((mv.vis_spd - old_vis) / dt) - mv.acc) * 0.1
+        mv.vy = vy
+
+        local ground = math.abs(vy) < 0.08 and math.abs(mv.pvy) < 0.08
+        mv.ground = ground
+
+        -- пик скорости (держится в воздухе, после приземления сбрасывается через sp_peak_hold)
+        if ground then
+            mv.gtime = mv.gtime + dt
+            if mv.gtime > M.sp_peak_hold then mv.peak = mv.vis_spd end
+        else
+            mv.gtime = 0
+            if mv.vis_spd > mv.peak then mv.peak = mv.vis_spd end
+        end
+
+        -- взлёт / падение (нужно для скорости в скобках и маркера приземления)
+        if not ground then
+            if mv.w_ground then
+                mv.takeoff_y, mv.apex_y, mv.fallen = y, y, false
+                mv.takeoff_spd = math.min(mv.raw_spd, gcap_val())
+            end
+            -- прыжок (в т.ч. бхоп без касания земли): запоминаем скорость взлёта
+            if vy > M.jump_thr and mv.pvy <= M.jump_thr then
+                mv.takeoff_spd = math.min(mv.raw_spd, gcap_val())
+            end
+            if y > mv.apex_y then mv.apex_y = y
+            elseif (mv.apex_y - y) > 0.15 and vy < -0.5 then mv.fallen = true end
+        else
+            mv.takeoff_y = y
+            mv.takeoff_spd = math.min(mv.raw_spd, gcap_val())
+            mv.fallen = false
+        end
+
+        mv.w_ground, mv.pvy = ground, vy
+    end
+
+    mv.px, mv.py, mv.pz, mv.pt = x, y, z, now
+end
+
+-- ---------- шрифт (если API чита умеет) ----------
+local font_api = { scanned = false, set = nil, reset = nil, set_name = nil, found = "" }
+local function font_discover()
+    font_api.scanned = true
+    local names = {}
+    if type(draw) == "table" or type(draw) == "userdata" then
+        pcall(function()
+            for k, v in pairs(draw) do
+                if type(k) == "string" and k:lower():find("font") then
+                    names[#names + 1] = k
+                end
+            end
+        end)
+    end
+    font_api.found = table.concat(names, ", ")
+    if #names > 0 then pcall(cheat.log, "draw font API: " .. font_api.found) end
+    for _, nm in ipairs({ "set_font", "setfont", "use_font", "push_font", "font" }) do
+        local ok, f = pcall(function() return draw[nm] end)
+        if ok and type(f) == "function" then font_api.set, font_api.set_name = f, nm break end
+    end
+    for _, nm in ipairs({ "reset_font", "pop_font", "default_font", "restore_font" }) do
+        local ok, f = pcall(function() return draw[nm] end)
+        if ok and type(f) == "function" then font_api.reset = f break end
+    end
+end
+pcall(font_discover)
+
+-- ---------- вспомогательное ----------
+local HEST = 15   -- оценка высоты строки при масштабе 1 (px)
+local DIRS8 = { {1,0},{-1,0},{0,1},{0,-1},{1,1},{-1,-1},{1,-1},{-1,1} }
+local DIRS4 = { {1,0},{-1,0},{0,1},{0,-1} }
+
+local function mv_clamp(v, lo, hi) if v < lo then return lo elseif v > hi then return hi end return v end
+local function mv_lerp(a, b, t_) return a + (b - a) * t_ end
+local function mv_rgb(r1, g1, b1, r2, g2, b2, t_)
+    t_ = mv_clamp(t_, 0, 1)
+    return math.floor(mv_lerp(r1, r2, t_) + 0.5), math.floor(mv_lerp(g1, g2, t_) + 0.5), math.floor(mv_lerp(b1, b2, t_) + 0.5)
+end
+local function mv_hsv(h)
+    h = h % 1
+    local i_ = math.floor(h * 6)
+    local f = h * 6 - i_
+    local q = 1 - f
+    local r, g, b
+    i_ = i_ % 6
+    if i_ == 0 then r, g, b = 1, f, 0 elseif i_ == 1 then r, g, b = q, 1, 0
+    elseif i_ == 2 then r, g, b = 0, 1, f elseif i_ == 3 then r, g, b = 0, q, 1
+    elseif i_ == 4 then r, g, b = f, 0, 1 else r, g, b = 1, 0, q end
+    return math.floor(r * 255), math.floor(g * 255), math.floor(b * 255)
+end
+
+local function u_chars(s)
+    local out = {}
+    for ch in s:gmatch("[\1-\127\194-\244][\128-\191]*") do out[#out + 1] = ch end
+    return out
+end
+
+local function sp_width(str, sc)
+    local n = #u_chars(str)
+    if M.sp_charmode then return n * (M.sp_cw * sc + M.sp_space) end
+    return n * M.sp_cw * sc
+end
+
+-- ---------- вывод текста скорости ----------
+local function sp_raw(x, y, str, r, g, b, a, sc)
+    if a <= 0 or str == "" then return end
+    if M.sp_charmode then
+        local chars = u_chars(str)
+        local cell = M.sp_cw * sc + M.sp_space
+        local x0 = x - (#chars * cell) / 2 + cell / 2
+        for i_ = 1, #chars do
+            draw.text(x0 + (i_ - 1) * cell, y, chars[i_], r, g, b, a, sc, true)
+        end
+    else
+        draw.text(x, y, str, r, g, b, a, sc, true)
+    end
+end
+
+local function sp_main(x, y, str, r, g, b, a, sc)
+    local bw = M.sp_bold
+    if bw > 0 then
+        sp_raw(x - bw, y, str, r, g, b, a, sc)
+        sp_raw(x + bw, y, str, r, g, b, a, sc)
+        if bw > 1.2 then
+            sp_raw(x, y - bw, str, r, g, b, a, sc)
+            sp_raw(x, y + bw, str, r, g, b, a, sc)
+        end
+    end
+    sp_raw(x, y, str, r, g, b, a, sc)
+end
+
+local function sp_styled(x, y, str, r, g, b, a, sc)
+    if a <= 0 then return end
+    local st = M.sp_style
+    local or_, og, ob = 0, 0, 0
+    if M.sp_ol_mode == 2 then or_, og, ob = r, g, b
+    elseif M.sp_ol_mode == 3 then or_, og, ob = M.sp_ol_r, M.sp_ol_g, M.sp_ol_b end
+    local gr, gg, gb = or_, og, ob            -- цвет свечения: чёрный свечения не даёт, берём цвет текста
+    if M.sp_ol_mode == 1 then gr, gg, gb = r, g, b end
+    local sa = math.floor(a * M.sp_sh_a / 100)
+    local so = M.sp_sh_off
+    local gl = M.sp_glow / 100
+
+    if st == 1 then
+        sp_raw(x + so, y + so, str, 0, 0, 0, sa, sc)
+    elseif st == 2 then
+        local w = M.sp_out_w
+        for _, d in ipairs(DIRS8) do
+            sp_raw(x + d[1] * w, y + d[2] * w, str, or_, og, ob, math.floor(a * 0.8), sc)
+        end
+    elseif st == 3 then
+        sp_raw(x, y, str, gr, gg, gb, math.floor(a * gl), sc + 0.12)
+        sp_raw(x, y, str, gr, gg, gb, math.floor(a * gl * 0.5), sc + 0.24)
+        sp_raw(x + 1, y + 1, str, 0, 0, 0, math.floor(a * 0.7), sc)
+    elseif st == 5 then
+        for k = 3, 1, -1 do
+            sp_raw(x + so * k, y + so * k, str, 0, 0, 0, math.floor(sa * (1 - (k - 1) * 0.28)), sc)
+        end
+    elseif st == 6 then
+        local w = M.sp_out_w
+        for _, d in ipairs(DIRS4) do
+            sp_raw(x + d[1] * w, y + d[2] * w, str, or_, og, ob, math.floor(a * 0.9), sc)
+        end
+    elseif st == 7 then
+        for k = 4, 1, -1 do
+            sp_raw(x, y, str, gr, gg, gb, math.floor(a * gl * 0.45 / k), sc + 0.1 * k)
+        end
+        sp_raw(x + 1, y + 1, str, 0, 0, 0, math.floor(a * 0.6), sc)
+    elseif st == 8 then
+        sp_raw(x - 1, y - 1, str, 255, 255, 255, math.floor(a * 0.45), sc)
+        sp_raw(x + so, y + so, str, 0, 0, 0, sa, sc)
+    end
+    sp_main(x, y, str, r, g, b, a, sc)
+end
+
+-- цвет скорости по выбранному режиму
+local function sp_color(now)
+    local v, m = mv.vis_spd, M.sp_col_mode
+    local r1, g1, b1 = M.sp_r, M.sp_g, M.sp_b
+    local r2, g2, b2 = M.sp_r2, M.sp_g2, M.sp_b2
+    local r3, g3, b3 = M.sp_r3, M.sp_g3, M.sp_b3
+    if m == 2 then
+        local lo = M.sp_thr_lo
+        local hi = math.max(M.sp_thr_hi, lo + 1)
+        local mx = math.max(M.sp_thr_max, hi + 1)
+        if v <= lo then return r1, g1, b1 end
+        if v < hi then return mv_rgb(r1, g1, b1, r2, g2, b2, (v - lo) / (hi - lo)) end
+        return mv_rgb(r2, g2, b2, r3, g3, b3, (v - hi) / (mx - hi))
+    elseif m == 3 then
+        if mv.ground then return r1, g1, b1 end
+        if mv.fallen then return r3, g3, b3 end
+        return r2, g2, b2
+    elseif m == 4 then
+        return mv_hsv(now * M.sp_rb_spd)
+    elseif m == 5 then
+        if mv.peak > 1 then
+            return mv_rgb(r3, g3, b3, r2, g2, b2, (v / mv.peak - 0.85) / 0.12)
+        end
+        return r1, g1, b1
+    elseif m == 6 then
+        local a = mv.acc
+        if a >= 0 then return mv_rgb(r1, g1, b1, r2, g2, b2, a / 40) end
+        return mv_rgb(r1, g1, b1, r3, g3, b3, -a / 40)
+    end
+    return r1, g1, b1
+end
+
+local function sp_draw(ha, now, dt, w, h)
+    -- отдельное плавное появление скорости (условия показа из раздела "Поведение")
+    local show = true
+    if M.sp_air_only and mv.ground then show = false end
+    if mv.vis_spd < M.sp_min_show then show = false end
+    mv.sp_a = mv.sp_a + ((show and 1 or 0) - mv.sp_a) * (1 - math.exp(-dt * M.fade))
+    if mv.sp_a < 0.01 then return end
+    local fa = ha * mv.sp_a
+    local A = math.floor(245 * fa * M.sp_alpha / 100)
+    if A <= 0 then return end
+    local slide = (1 - fa) * M.sp_slide
+
+    -- позиция
+    local bx, by = w / 2, h / 2
+    local an = M.sp_anchor
+    if an == 2 then bx, by = w / 2, h * 0.12
+    elseif an == 3 then bx, by = w / 2, h * 0.88
+    elseif an == 4 then bx, by = w * 0.1, h * 0.12
+    elseif an == 5 then bx, by = w * 0.9, h * 0.12
+    elseif an == 6 then bx, by = w * 0.1, h * 0.88
+    elseif an == 7 then bx, by = w * 0.9, h * 0.88 end
+    local X, Y = bx + M.sp_x, by + M.sp_y + slide
+
+    -- числа
+    local step = ({ 1, 5, 10 })[M.sp_round] or 1
+    local gc = gcap_val()
+    local v_now = math.floor(mv.vis_spd / step + 0.5) * step
+    local v_show = mv.ground and math.min(v_now, gc) or v_now
+    local v_cap = mv.ground and math.min(v_now, gc) or math.floor(mv.takeoff_spd + 0.5)
+    v_cap = math.min(v_cap, gc)
+
+    local main = tostring(v_show)
+    if M.sp_suffix > 1 then main = main .. " " .. SUFFIXES[M.sp_suffix] end
+    local cap
+    local f = M.vel_mode
+    if f == 2 then cap = string.format("(%d)", v_cap)
+    elseif f == 3 then cap = string.format("| %d", v_cap)
+    elseif f == 4 then cap = string.format("/ %d", v_cap)
+    elseif f == 5 then cap = string.format("(%+d)", v_show - v_cap) end
+
+    -- размеры
+    local sc = M.sp_size / 100
+    if M.sp_pulse > 0 then
+        sc = sc * (1 + M.sp_pulse / 100 * mv_clamp(mv.acc / 150, 0, 1) * 0.3)
+    end
+    local csc = sc * M.sp_cap_scale / 100
+    local hm = HEST * sc
+    local wm = sp_width(main, sc)
+    local wc, gap = 0, 0
+    if cap then
+        wc = sp_width(cap, csc)
+        gap = M.sp_cw * sc * 0.6 + M.sp_gap
+    end
+    local total = wm + (cap and (gap + wc) or 0)
+    local left = X - total / 2
+    local mx = left + wm / 2
+    local cxp = left + wm + gap + wc / 2
+    local cyc = Y + (sc - csc) * HEST / 2
+    local r, g, b = sp_color(now)
+
+    -- доп. строки
+    local lines = {}
+    local esc = sc * M.sp_ex_scale / 100
+    local lb = M.sp_ex_lbl
+    local function ex(str) lines[#lines + 1] = { s = str, w = sp_width(str, esc) } end
+    if M.sp_ex_peak then ex((lb and "peak " or "") .. math.floor(mv.peak + 0.5)) end
+    if M.sp_ex_acc  then ex((lb and "acc " or "") .. string.format("%+d", math.floor(mv.acc + 0.5))) end
+    if M.sp_ex_vy   then ex((lb and "vy " or "") .. string.format("%.1f", mv.vy)) end
+    if M.sp_ex_to   then ex((lb and "takeoff " or "") .. math.floor(mv.takeoff_spd + 0.5)) end
+
+    -- раскладка по вертикали
+    local top, bot = Y, Y + hm
+    local W = total
+    local bar_y
+    if M.sp_bar then
+        bar_y = bot + M.sp_bar_gap
+        bot = bar_y + M.sp_bar_h
+        W = math.max(W, M.sp_bar_w)
+    end
+    local eh = HEST * esc
+    if #lines > 0 then
+        if M.sp_ex_pos == 1 then
+            for _, ln in ipairs(lines) do ln.y = bot + M.sp_ex_gap; bot = ln.y + eh end
+        else
+            for _, ln in ipairs(lines) do ln.y = top - M.sp_ex_gap - eh; top = ln.y end
+        end
+        for _, ln in ipairs(lines) do W = math.max(W, ln.w) end
+    end
+
+    -- плашка
+    if M.sp_bg then
+        local pad = M.sp_bg_pad
+        local px, py, pw, ph = X - W / 2 - pad, top - pad, W + pad * 2, (bot - top) + pad * 2
+        draw.rect(px, py, pw, ph, M.sp_bg_r, M.sp_bg_g, M.sp_bg_b,
+            math.floor(255 * M.sp_bg_a / 100 * fa), true, M.sp_bg_round)
+        if M.sp_bd then
+            draw.rect(px, py, pw, ph, M.sp_bd_r, M.sp_bd_g, M.sp_bd_b,
+                math.floor(255 * M.sp_bd_a / 100 * fa), false, M.sp_bg_round, M.sp_bd_w)
+        end
+    end
+
+    -- полоска
+    if M.sp_bar then
+        local bw, bh = M.sp_bar_w, M.sp_bar_h
+        local bxl = X - bw / 2
+        local ba = math.floor(255 * fa * M.sp_bar_a / 100)
+        if M.sp_bar_bg then draw.rect(bxl, bar_y, bw, bh, 0, 0, 0, math.floor(ba * 0.5), true, 2) end
+        local fr = mv_clamp(mv.vis_spd / M.sp_bar_max, 0, 1)
+        if fr > 0 then draw.rect(bxl, bar_y, math.max(1, bw * fr), bh, r, g, b, ba, true, 2) end
+        if M.sp_bar_mark and gc < 1e8 then
+            local mk = mv_clamp(gc / M.sp_bar_max, 0, 1)
+            draw.rect(bxl + bw * mk - 1, bar_y - 2, 2, bh + 4, 255, 255, 255, math.floor(ba * 0.8), true, 0)
+        end
+    end
+
+    -- текст (с выбранным шрифтом, если API чита это умеет)
+    local font_on = M.sp_font > 1 and font_api.set ~= nil
+    if font_on then
+        local nm = FONTS[M.sp_font]
+        if not pcall(font_api.set, nm) then pcall(font_api.set, nm, 16) end
+    end
+
+    sp_styled(mx, Y, main, r, g, b, A, sc)
+    if cap then
+        local cr, cg, cb = r, g, b
+        if M.sp_cap_mode == 2 then cr, cg, cb = M.sp_cr, M.sp_cg, M.sp_cb end
+        sp_styled(cxp, cyc, cap, cr, cg, cb, math.floor(A * M.sp_cap_a / 100), csc)
+    end
+    local ea = math.floor(A * M.sp_ex_a / 100)
+    for _, ln in ipairs(lines) do
+        sp_styled(X, ln.y, ln.s, M.sp_ex_r, M.sp_ex_g, M.sp_ex_b, ea, esc)
+    end
+
+    if font_on and font_api.reset then pcall(font_api.reset) end
+end
+
+-- ---------- HUD (draw) ----------
+local function mv_draw()
+    if not powered or not loaded then return end
+    local now = now_t()
+    local dt = math.min(0.1, math.max(0, now - mv.dlast))
+    mv.dlast = now
+
+    local live = M.on and mv.px ~= nil and state ~= "playing" and game.in_match()
+    local target = 0
+    if live then
+        if M.show_mode == 1 then
+            target = 1
+        elseif mv.vis_spd >= 1 then
+            target = 1
+        end
+    end
+    -- плавное появление / исчезновение (одинаково при любом fps)
+    mv.hud_a = mv.hud_a + (target - mv.hud_a) * (1 - math.exp(-dt * M.fade))
+    if mv.hud_a < 0.01 then return end
+    local ha = mv.hud_a
+
+    -- маркер приземления
+    if M.land_shape > 1 and live and not mv.ground and (math.abs(mv.vx) > 0.1 or math.abs(mv.vz) > 0.1) then
+        local g_acc = 16.5
+        local vyy = mv.pvy
+        local dyy = math.max(mv.py - mv.takeoff_y, 0)
+        local disc = vyy * vyy + 2 * g_acc * dyy
+        local t_land = (vyy + math.sqrt(disc)) / g_acc
+        if t_land > 0.03 and t_land < 2.5 then
+            local lx = mv.px + mv.vx * t_land
+            local lz = mv.pz + mv.vz * t_land
+            local sx, sy, on_scr = draw.world_to_screen(lx, mv.takeoff_y + 0.02, lz)
+            if on_scr then
+                local r = mv.fallen and 65 or 245
+                local g = 255
+                local b = mv.fallen and 115 or 245
+                local a1, a2, a3 = math.floor(150 * ha), math.floor(225 * ha), math.floor(240 * ha)
+                if M.land_shape == 2 then
+                    draw.circle(sx, sy, 11, 0, 0, 0, a1, false, 2.5)
+                    draw.circle(sx, sy, 11, r, g, b, a2, false, 1.6)
+                    draw.circle(sx, sy, 2.5, r, g, b, a3, true)
+                else
+                    local sz = 18
+                    draw.rect(sx - sz / 2, sy - sz / 2, sz, sz, 0, 0, 0, a1, false, 2, 2.5)
+                    draw.rect(sx - sz / 2, sy - sz / 2, sz, sz, r, g, b, a2, false, 2, 1.6)
+                    draw.rect(sx - 2, sy - 2, 4, 4, r, g, b, a3, true, 1)
+                end
+            end
+        end
+    end
+
+    local w, h = draw.screen_size()
+    if M.sp_on then sp_draw(ha, now, dt, w, h) end
+end
+
+-- ============================================================
+--  Запись
+-- ============================================================
+local function add_point(s, p, t)
+    local n = s.n + 1
+    s.n = n
+    s.T[n], s.X[n], s.Y[n], s.Z[n] = t, p.x, p.y, p.z
+    s.YAW[n], s.PIT[n] = p.yaw or 0, p.pitch or 0
+    last_t, last_x, last_y, last_z = t, p.x, p.y, p.z
+end
+
+-- Постобработка: ровная сетка 60 Гц + умное сглаживание по горизонтали
+-- (высота не сглаживается, стрейфы сохраняются)
+local function finalize(s)
+    local n = s.n
+    if n < 3 then return end
+    local T, X, Y, Z, YAW, PIT = s.T, s.X, s.Y, s.Z, s.YAW, s.PIT
+    local total = T[n]
+    if total <= 0 then return end
+
+    local dt = 1 / 60
+    local m = math.ceil(total / dt) + 1
+    if m > MAX_POINTS then m = MAX_POINTS; dt = total / (m - 1) end
+
+    local nT, nX, nY, nZ, nYAW, nPIT = {}, {}, {}, {}, {}, {}
+    local j = 1
+    for k = 1, m do
+        local t = math.min((k - 1) * dt, total)
+        while j < n - 1 and T[j + 1] <= t do j = j + 1 end
+        local span = T[j + 1] - T[j]
+        local f = 0
+        if span > 0 then f = (t - T[j]) / span end
+        if f < 0 then f = 0 elseif f > 1 then f = 1 end
+        nT[k] = t
+        nX[k] = X[j] + (X[j + 1] - X[j]) * f
+        nY[k] = Y[j] + (Y[j + 1] - Y[j]) * f
+        nZ[k] = Z[j] + (Z[j + 1] - Z[j]) * f
+        local dyaw = ((YAW[j + 1] - YAW[j] + 180) % 360) - 180
+        nYAW[k] = YAW[j] + dyaw * f
+        nPIT[k] = PIT[j] + (PIT[j + 1] - PIT[j]) * f
+    end
+
+    -- Сглаживание только по горизонтали, но с сохранением стрейфов:
+    -- где точка сильно отклоняется от среднего окна (резкая смена направления) -
+    -- остаётся почти оригинальная позиция, где отклонение мало (дрожь) - сглаживается.
+    local w = math.floor(S.smooth or 0)
+    if w > 0 and m > 2 then
+        local A = { nX, nY, nZ }
+        local ha, hb = nil, nil
+        for a = 1, 3 do
+            if a ~= s.up then
+                if not ha then ha = a else hb = a end
+            end
+        end
+        local s1, s2 = A[ha], A[hb]
+        local d1, d2 = {}, {}
+        local keep = (S.strafe_keep or 80) / 100
+        local thr = 2.0
+        for k = 1, m do
+            local ww = math.min(w, k - 1, m - k)
+            local cnt = 2 * ww + 1
+            local a1, a2 = 0, 0
+            for q = k - ww, k + ww do a1 = a1 + s1[q]; a2 = a2 + s2[q] end
+            a1, a2 = a1 / cnt, a2 / cnt
+            local dev = math.sqrt((s1[k] - a1) ^ 2 + (s2[k] - a2) ^ 2)
+            local bl = math.min(1, dev / thr) * keep
+            d1[k] = a1 + (s1[k] - a1) * bl
+            d2[k] = a2 + (s2[k] - a2) * bl
+        end
+        A[ha], A[hb] = d1, d2
+        nX, nY, nZ = A[1], A[2], A[3]
+    end
+
+    s.T, s.X, s.Y, s.Z, s.YAW, s.PIT, s.n = nT, nX, nY, nZ, nYAW, nPIT, m
+    s.fin = true
+end
+
+local function end_recording()
+    if state == "recording" then
+        local s = slots[rec_slot]
+        finalize(s)
+        cheat.notify("Slot " .. rec_slot .. ": recorded " .. s.n .. " points")
+    end
+    state = "idle"
+end
+
+-- Выход из режима повтора: управление сразу возвращается игроку
+-- (ходьба, стрельба, камера). camera.reset() отменяет отложенные команды камеры.
+local function leave_play()
+    state = "idle"
+    sent = {}
+    pcall(camera.reset)
+end
+
+-- ============================================================
+--  Кнопки
+-- ============================================================
+local function detect_up(s, p)
+    -- ось "вверх" = ось, по которой камера дальше всего от точки игрока
+    local d = { (p.cam_x or p.x) - p.x, (p.cam_y or p.y) - p.y, (p.cam_z or p.z) - p.z }
+    local best = 3
+    local bv = math.abs(d[3])
+    for a = 1, 2 do
+        if math.abs(d[a]) > bv then best = a; bv = math.abs(d[a]) end
+    end
+    s.up = best
+    s.sgn = (d[best] >= 0) and 1 or -1
+    cheat.log(string.format("Slot axis: up=%d sign=%d eye offset=%.1f", best, s.sgn, d[best]))
+end
+
+local function start_record()
+    if not game.in_match() then
+        cheat.notify("Movement Recorder: you are not in a match")
+        return
+    end
+    if state == "recording" then end_recording() end
+    if state == "playing" then leave_play() end
+    state = "idle"
+    rec_slot = cur
+    local s = new_slot()
+    slots[rec_slot] = s
+    play_x = nil
+    local p = game.local_player()
+    detect_up(s, p)
+    state = "recording"
+    rec_start = cheat.time()
+    add_point(s, p, 0)
+    cheat.notify("Recording started, slot " .. rec_slot)
+end
+
+local function stop_all()
+    if state == "recording" then
+        end_recording()
+    elseif state == "playing" then
+        leave_play()
+        cheat.notify("Playback stopped")
+    end
+end
+
+local function delete_slot()
+    if state == "playing" then leave_play() end
+    state = "idle"
+    slots[cur] = new_slot()
+    play_x = nil
+    cheat.notify("Slot " .. cur .. " deleted")
+end
+
+local function begin_play(idx)
+    play_slot = idx
+    state = "playing"
+    play_start = cheat.time()
+    play_idx = 1
+    last_tp = 0
+    sent = {}
+end
+
+local function start_play()
+    local s = slots[cur]
+    if s.n < 2 then
+        cheat.notify("Slot " .. cur .. " is empty - record first")
+        return
+    end
+    if not game.in_match() then return end
+    if state == "recording" then end_recording() end
+    lag_est = 0
+    begin_play(cur)
+    cheat.notify("Playback started, slot " .. cur)
+end
+
+local function teleport_slot(where)
+    local s = slots[cur]
+    if s.n == 0 then
+        cheat.notify("Slot " .. cur .. " is empty")
+        return
+    end
+    if not game.in_match() then return end
+    if state == "recording" then
+        cheat.notify("Stop recording before teleport")
+        return
+    end
+    if state == "playing" then leave_play() end
+    local i = 1
+    if where == "end" then i = s.n end
+    game.teleport(s.X[i], s.Y[i], s.Z[i])
+end
+
+-- ============================================================
+--  UI
+-- ============================================================
+local function sld(key, label, mn, mx, def)
+    local v = ui.slider(key, label, mn, mx, vals[key] or def)
+    vals[key] = v
+    return v
+end
+
+local function chk(key, label, def)
+    local init = vals[key]
+    if init == nil then init = def end
+    local v = ui.checkbox(key, label, init)
+    vals[key] = v
+    return v
+end
+
+local function cmb(key, label, items, def)
+    local v = ui.combo(key, label, items, vals[key] or def)
+    vals[key] = v
+    return v
+end
+
+local PRESET_NAMES = { "Clarity (по умолчанию)", "Неон-градиент", "Минимал белый", "Радуга с рамкой", "Крупный на плашке" }
+local PRESETS = {
+    { sp_style = 1, sp_col_mode = 1, sp_r = 245, sp_g = 245, sp_b = 245, sp_bold = 0, sp_charmode = false,
+      sp_bg = false, sp_bar = false, sp_size = 170, sp_cap_scale = 100, sp_ol_mode = 1, sp_sh_a = 85,
+      sp_glow = 35, sp_cap_mode = 1, sp_ex_peak = false, sp_ex_acc = false, sp_ex_vy = false, sp_ex_to = false },
+    { sp_style = 3, sp_col_mode = 2, sp_r = 120, sp_g = 255, sp_b = 170, sp_r2 = 255, sp_g2 = 230, sp_b2 = 80,
+      sp_r3 = 255, sp_g3 = 80, sp_b3 = 120, sp_glow = 70, sp_ol_mode = 2, sp_size = 180, sp_bar = true, sp_bg = false },
+    { sp_style = 4, sp_col_mode = 1, sp_r = 255, sp_g = 255, sp_b = 255, sp_size = 140, sp_cap_scale = 70,
+      sp_cap_mode = 2, sp_cr = 150, sp_cg = 150, sp_cb = 150, sp_bold = 0, sp_bg = false, sp_bar = false },
+    { sp_style = 6, sp_col_mode = 4, sp_ol_mode = 1, sp_out_w = 1.2, sp_bg = true, sp_bg_a = 50, sp_bd = true,
+      sp_bd_r = 255, sp_bd_g = 255, sp_bd_b = 255, sp_bd_a = 70, sp_size = 170 },
+    { sp_style = 5, sp_size = 220, sp_bg = true, sp_bg_a = 65, sp_bg_round = 8, sp_bar = true, sp_ex_peak = true,
+      sp_charmode = true, sp_cw = 11, sp_space = 1, sp_col_mode = 2 },
+}
+
+local function sp_apply_preset(idx)
+    local pr = PRESETS[idx]
+    if not pr then return end
+    for f, v in pairs(pr) do
+        if FKEY[f] then
+            M[f] = v
+            vals[FKEY[f]] = v
+        end
+    end
+    REC.reset_sig()
+    cheat.notify("Пресет скорости применён: " .. PRESET_NAMES[idx])
+end
+
+local function sp_reset()
+    for _, e in ipairs(SPEC) do
+        vals[e.k] = nil
+        M[e.f] = e.d
+    end
+    REC.reset_sig()
+    cheat.notify("Настройки скорости сброшены")
+end
+
+-- строит элементы меню нужной страницы из списка SPEC
+local function sp_ui(pg)
+    for _, e in ipairs(SPEC) do
+        if e.p == pg then
+            if e.t == "chk" then M[e.f] = chk(e.k, e.l, e.d)
+            elseif e.t == "sld" then M[e.f] = sld(e.k, e.l, e.mn, e.mx, e.d)
+            else M[e.f] = cmb(e.k, e.l, e.items, e.d) end
+        end
+    end
+end
+
+local function power_off()
+    if not loaded or not powered then return end
+    stop_all()
+    pcall(camera.reset)
+    mv_off()
+    powered = false
+    sd_start = now_t()
+end
+
+local function power_on()
+    powered = true
+    loaded = false
+    ld_start, ld_done, ld_pct = nil, nil, 0
+    sd_start = nil
+end
+
+local page = 1
+local rec_sig = nil
+function REC.reset_sig() rec_sig = nil end
+
+-- pg: 1 = рекордер, 2..7 = страницы скорости; pgfn пересоздаёт общий выбор раздела после ui.clear()
+function REC.menu(pg, pgfn)
+    page = pg
+    local sig
+    if not powered then sig = "off"
+    elseif not loaded then sig = "load"
+    else sig = collapsed and "c" or ("e" .. page) end
+    if rec_sig ~= sig then
+        ui.clear()
+        rec_sig = sig
+        pgfn()
+    end
+
+    if not powered then
+        if ui.button("btn_on", "Включить рекордер") then power_on() end
+        return
+    end
+    if not loaded then
+        ui.label("loading", "Loading... " .. math.floor(ld_pct) .. "%")
+        return
+    end
+
+    local boff = ui.button("btn_off", "Выключить рекордер (прощание)")
+    local tgl = ui.button("btn_toggle", collapsed and "[+] Развернуть настройки" or "[-] Свернуть настройки")
+    cur = cmb("slot", "Слот (запись / повтор / телепорт)", SLOT_NAMES, 1)
+    local b1  = ui.button("btn_start",  "1. Начать запись движений")
+    local b2  = ui.button("btn_stop",   "2. Остановить")
+    local b3  = ui.button("btn_delete", "3. Удалить запись слота")
+    local b4  = ui.button("btn_play",   "4. Начать повтор")
+    local tp1 = ui.button("btn_tp_start", "Телепорт в НАЧАЛО слота")
+    local tp2 = ui.button("btn_tp_end",   "Телепорт в КОНЕЦ слота")
+
+    local st = "Слот " .. cur .. " | " .. state .. " | точек: " .. slots[cur].n
+    if state == "playing" then st = st .. " | лаг: " .. math.floor(lag_est * 1000) .. " мс" end
+    ui.label("status", st)
+
+    if not collapsed then
+        if page == 1 then
+            S.chain       = chk("set_chain", "Повтор цепочкой: все слоты подряд", false)
+            S.loop        = chk("set_loop", "Повтор: зациклить", false)
+            S.play_angles = chk("set_playang", "Повтор: поворачивать камеру", true)
+            S.speed       = sld("set_speed", "Повтор: скорость x", 0.25, 3, 1)
+            S.auto_lag    = chk("set_autolag", "Авто-компенсация задержки", true)
+            S.lead_ms     = sld("set_lead", "Ручная компенсация задержки (мс)", 0, 300, 40)
+            S.smooth      = sld("set_smooth", "Сглаживание движения (0-8)", 0, 8, 3)
+            S.strafe_keep = sld("set_strafekeep", "Сохранять стрейфы (%)", 0, 100, 100)
+            S.step        = sld("set_step",  "Запись: мин. шаг (юниты)", 0, 20, 0.05)
+            S.tp_ms       = sld("set_tp_ms", "Повтор: интервал телепорта (мс)", 0, 200, 0)
+
+            S.ov_on       = chk("set_ov", "Надпись записи/повтора внизу слева", true)
+            S.ov_ru       = chk("set_ovru", "Надпись по-русски (если не квадраты)", false)
+            S.ov_scale    = sld("set_ovscale", "Надпись: размер", 0.8, 3, 1.4)
+            S.ov_x        = sld("set_ovx", "Надпись: отступ слева", 0, 300, 24)
+            S.ov_y        = sld("set_ovy", "Надпись: отступ снизу", 20, 400, 70)
+
+            S.show_all    = chk("set_all", "Рисовать все слоты", true)
+            S.show_line   = chk("set_line", "Показывать полосу пути", true)
+            S.show_dot    = chk("set_dot", "Точка текущей позиции при повторе", true)
+            S.l_thick     = sld("set_lthick", "Полоса: толщина", 0.5, 8, 1.6)
+            S.l_prec      = sld("set_lprec", "Полоса: точность стрейфов (юниты)", 0.05, 5, 0.3)
+            S.l_detail    = sld("set_ldetail", "Полоса: макс. отрезков", 60, 460, 400)
+            S.l_r         = sld("set_lr", "Полоса: R", 0, 255, 80)
+            S.l_g         = sld("set_lg", "Полоса: G", 0, 255, 170)
+            S.l_b         = sld("set_lb", "Полоса: B", 0, 255, 255)
+            S.l_a         = sld("set_la", "Полоса: прозрачность", 0, 255, 200)
+            S.z_off       = sld("set_zoff", "Полоса: смещение по высоте", -100, 100, 0)
+            S.ready = true
+        else
+            sp_ui(page)
+            if page == 2 then
+                local pr = cmb("sp_preset", "Пресет оформления", PRESET_NAMES, 1)
+                if ui.button("btn_sp_preset", "Применить пресет") then sp_apply_preset(pr) end
+                if ui.button("btn_sp_reset", "Сбросить все настройки скорости") then sp_reset() end
+            elseif page == 3 then
+                ui.label("sp_font_info", font_api.set
+                    and ("API шрифта: draw." .. font_api.set_name)
+                    or "Смена шрифта: в Lua API чита функции не найдено (работают стили, жирность, посимвольный режим)")
+                if ui.button("btn_font_dump", "Вывести draw-функции чита в журнал") then
+                    local list = {}
+                    pcall(function()
+                        for k, v in pairs(draw) do
+                            if type(v) == "function" then list[#list + 1] = tostring(k) end
+                        end
+                    end)
+                    table.sort(list)
+                    print("draw API: " .. table.concat(list, ", "))
+                    cheat.notify("Список draw-функций выведен в журнал Lua")
+                end
+            end
+        end
+    end
+
+    if boff then power_off() return end
+    if tgl then collapsed = not collapsed end
+    if b1 then start_record() end
+    if b2 then stop_all() end
+    if b3 then delete_slot() end
+    if b4 then start_play() end
+    if tp1 then teleport_slot("start") end
+    if tp2 then teleport_slot("end") end
+end
+
+-- ============================================================
+--  tick
+-- ============================================================
+local function record_step()
+    local s = slots[rec_slot]
+    local p = game.local_player()
+    local now = cheat.time() - rec_start
+    local dx, dy, dz = p.x - last_x, p.y - last_y, p.z - last_z
+    local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+
+    if d > S.step or (now - last_t) >= 0.25 then
+        if s.n >= MAX_POINTS then
+            cheat.notify("Point limit reached")
+            end_recording()
+            return
+        end
+        add_point(s, p, now)
+    end
+end
+
+-- Оценка задержки: находим, какую из недавно отправленных точек игрок занимает сейчас
+local function update_lag(p, now)
+    local cnt = #sent
+    if cnt < 10 then return end
+    local f, l = sent[1], sent[cnt]
+    local dx, dy, dz = l.x - f.x, l.y - f.y, l.z - f.z
+    if dx * dx + dy * dy + dz * dz < 900 then return end -- движение < 30 юнитов: оценка ненадёжна
+
+    local best, bd = nil, 1e30
+    for k = 1, cnt do
+        local e = sent[k]
+        local ex, ey, ez = e.x - p.x, e.y - p.y, e.z - p.z
+        local d = ex * ex + ey * ey + ez * ez
+        if d < bd then bd = d; best = e end
+    end
+    local lag = now - best.t
+    if lag < 0 then lag = 0 end
+    if lag > 0.3 then lag = 0.3 end
+    lag_est = lag_est * 0.9 + lag * 0.1
+end
+
+local function catmull(p0, p1, p2, p3, f)
+    local f2, f3 = f * f, f * f * f
+    return 0.5 * ((2 * p1) + (p2 - p0) * f
+        + (2 * p0 - 5 * p1 + 4 * p2 - p3) * f2
+        + (3 * p1 - p0 - 3 * p2 + p3) * f3)
+end
+
+local function next_slot_in_chain(from)
+    for i = from + 1, NUM_SLOTS do
+        if slots[i].n >= 2 then return i end
+    end
+    return nil
+end
+
+local function play_step()
+    local s = slots[play_slot]
+    local n = s.n
+    local total = s.T[n]
+    local rt = cheat.time()
+    local now = (rt - play_start) * S.speed
+    play_t = math.min(now, total)
+
+    if now >= total then
+        game.teleport(s.X[n], s.Y[n], s.Z[n])
+        play_x, play_y, play_z = s.X[n], s.Y[n], s.Z[n]
+        local nxt = nil
+        if S.chain then
+            nxt = next_slot_in_chain(play_slot)
+            if not nxt and S.loop then nxt = next_slot_in_chain(0) end
+        elseif S.loop then
+            nxt = play_slot
+        end
+        if nxt then
+            begin_play(nxt)
+        else
+            -- повтор закончился: сразу отдаём управление (ходьба, стрельба, камера)
+            leave_play()
+            cheat.notify("Playback finished - you have control")
+        end
+        return
+    end
+
+    -- упреждение: целимся туда, где игрок должен быть через время задержки
+    local lead = S.lead_ms / 1000
+    if S.auto_lag then lead = lag_est end
+    local tt = math.min(now + lead * S.speed, total)
+
+    while play_idx < n - 1 and s.T[play_idx + 1] <= tt do
+        play_idx = play_idx + 1
+    end
+
+    local i, j = play_idx, play_idx + 1
+    local span = s.T[j] - s.T[i]
+    local f = 0
+    if span > 0 then f = (tt - s.T[i]) / span end
+    if f < 0 then f = 0 elseif f > 1 then f = 1 end
+
+    local x, y, z
+    if s.fin and n >= 4 then
+        local a, d = math.max(i - 1, 1), math.min(j + 1, n)
+        x = catmull(s.X[a], s.X[i], s.X[j], s.X[d], f)
+        y = catmull(s.Y[a], s.Y[i], s.Y[j], s.Y[d], f)
+        z = catmull(s.Z[a], s.Z[i], s.Z[j], s.Z[d], f)
+    else
+        x = s.X[i] + (s.X[j] - s.X[i]) * f
+        y = s.Y[i] + (s.Y[j] - s.Y[i]) * f
+        z = s.Z[i] + (s.Z[j] - s.Z[i]) * f
+    end
+    play_x, play_y, play_z = x, y, z
+
+    if (rt - last_tp) * 1000 >= S.tp_ms then
+        game.teleport(x, y, z)
+        last_tp = rt
+        sent[#sent + 1] = { t = rt, x = x, y = y, z = z }
+        if #sent > 45 then table.remove(sent, 1) end
+    end
+
+    if S.auto_lag then update_lag(game.local_player(), rt) end
+
+    if S.play_angles then
+        -- углы берём на текущий момент (камера не имеет задержки телепорта)
+        local k = play_idx
+        while k < n - 1 and s.T[k + 1] <= now do k = k + 1 end
+        local sp = s.T[k + 1] - s.T[k]
+        local ff = 0
+        if sp > 0 then ff = (now - s.T[k]) / sp end
+        if ff < 0 then ff = 0 elseif ff > 1 then ff = 1 end
+        local dyaw = ((s.YAW[k + 1] - s.YAW[k] + 180) % 360) - 180
+        camera.set_angles(s.YAW[k] + dyaw * ff, s.PIT[k] + (s.PIT[k + 1] - s.PIT[k]) * ff)
+    end
+end
+
+function REC.tick()
+    if not loaded or not powered then
+        mv_off()
+        return
+    end
+
+    local ok, e = pcall(mv_tick)
+    if not ok and not mv.err then
+        mv.err = true
+        cheat.notify("movement error: " .. tostring(e))
+    end
+
+    if state ~= "idle" and not game.in_match() then
+        if state == "playing" then leave_play() else end_recording() end
+        state = "idle"
+        return
+    end
+
+    if state == "recording" then
+        record_step()
+    elseif state == "playing" then
+        play_step()
+    end
+
+end
+
+-- ============================================================
+--  draw
+-- ============================================================
+local function lift(s, x, y, z, off)
+    local up, sg = s.up or 3, s.sgn or 1
+    if up == 1 then return x + off * sg, y, z end
+    if up == 2 then return x, y + off * sg, z end
+    return x, y, z + off * sg
+end
+
+local function project(s, x, y, z)
+    local ux, uy, uz = lift(s, x, y, z, S.z_off)
+    return draw.world_to_screen(ux, uy, uz)
+end
+
+-- Точная полоса: рисуется по реальным записанным точкам (прямые отрезки),
+-- поэтому стрейфы и резкие повороты видны как есть. Чтобы уложиться в лимит
+-- линий, лишние точки на прямых участках отбрасываются (алгоритм Дугласа-Пекера),
+-- а углы и рывки всегда сохраняются.
+local function rdp_keep(s, eps, budget)
+    local n = s.n
+    local X, Y, Z = s.X, s.Y, s.Z
+    local keep = { [1] = true, [n] = true }
+    local cnt = 2
+    local stack = { { 1, n } }
+    local sp = 1
+    while sp > 0 do
+        local seg = stack[sp]; stack[sp] = nil; sp = sp - 1
+        local lo, hi = seg[1], seg[2]
+        if hi - lo > 1 then
+            local ax, ay, az = X[lo], Y[lo], Z[lo]
+            local vx, vy, vz = X[hi] - ax, Y[hi] - ay, Z[hi] - az
+            local vv = vx * vx + vy * vy + vz * vz
+            local dmax, idx = -1, nil
+            for k = lo + 1, hi - 1 do
+                local wx, wy, wz = X[k] - ax, Y[k] - ay, Z[k] - az
+                local t = 0
+                if vv > 0 then t = (wx * vx + wy * vy + wz * vz) / vv end
+                if t < 0 then t = 0 elseif t > 1 then t = 1 end
+                local ex, ey, ez = wx - vx * t, wy - vy * t, wz - vz * t
+                local d = ex * ex + ey * ey + ez * ez
+                if d > dmax then dmax = d; idx = k end
+            end
+            if dmax > eps * eps then
+                keep[idx] = true
+                cnt = cnt + 1
+                if cnt > budget + 1 then return nil end
+                sp = sp + 1; stack[sp] = { lo, idx }
+                sp = sp + 1; stack[sp] = { idx, hi }
+            end
+        end
+    end
+    local list = {}
+    for k in pairs(keep) do list[#list + 1] = k end
+    table.sort(list)
+    return list
+end
+
+-- Центрипетальный Catmull-Rom (Barry-Goldman): проходит ровно через опорные точки,
+-- не делает петель и перелётов на резких углах (стрейфах).
+local function cr_point(p0, p1, p2, p3, t0, t1, t2, t3, t)
+    local function lerp3(a, b, ta, tb, tt)
+        local d = tb - ta
+        if d < 1e-9 then return b[1], b[2], b[3] end
+        local u = (tt - ta) / d
+        return a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u, a[3] + (b[3] - a[3]) * u
+    end
+    -- lerp3 здесь: точка = a*(tb-tt)/d + b*(tt-ta)/d
+    local A1 = { lerp3(p0, p1, t0, t1, t) }
+    local A2 = { lerp3(p1, p2, t1, t2, t) }
+    local A3 = { lerp3(p2, p3, t2, t3, t) }
+    local B1 = { lerp3(A1, A2, t0, t2, t) }
+    local B2 = { lerp3(A2, A3, t1, t3, t) }
+    return lerp3(B1, B2, t1, t2, t)
+end
+
+-- плотная гладкая кривая через опорные точки (кэшируется, пока запись не изменилась)
+local function build_curve(s, idx, budget)
+    local c = #idx
+    local P = {}
+    for k = 1, c do
+        local i = idx[k]
+        P[k] = { s.X[i], s.Y[i], s.Z[i] }
+    end
+    -- длины отрезков и параметры центрипетального сплайна
+    local len, total = {}, 0
+    for k = 1, c - 1 do
+        local a, b = P[k], P[k + 1]
+        local d = math.sqrt((b[1] - a[1]) ^ 2 + (b[2] - a[2]) ^ 2 + (b[3] - a[3]) ^ 2)
+        len[k] = d
+        total = total + d
+    end
+    local seg_budget = math.max(c - 1, math.floor(budget * 0.6))
+    local CX, CY, CZ = { P[1][1] }, { P[1][2] }, { P[1][3] }
+    local m = 1
+    for k = 1, c - 1 do
+        local p0 = P[math.max(k - 1, 1)]
+        local p1, p2 = P[k], P[k + 1]
+        local p3 = P[math.min(k + 2, c)]
+        local function dist(a, b)
+            return math.sqrt(math.sqrt((b[1] - a[1]) ^ 2 + (b[2] - a[2]) ^ 2 + (b[3] - a[3]) ^ 2)) + 1e-4
+        end
+        local t0 = 0
+        local t1 = t0 + dist(p0, p1)
+        local t2 = t1 + dist(p1, p2)
+        local t3 = t2 + dist(p2, p3)
+        local sub = 1
+        if total > 0 then sub = math.floor(seg_budget * len[k] / total) end
+        if sub < 1 then sub = 1 elseif sub > 14 then sub = 14 end
+        for q = 1, sub do
+            local t = t1 + (t2 - t1) * (q / sub)
+            local x, y, z = cr_point(p0, p1, p2, p3, t0, t1, t2, t3, t)
+            m = m + 1
+            CX[m], CY[m], CZ[m] = x, y, z
+        end
+    end
+    return { x = CX, y = CY, z = CZ, n = m }
+end
+
+local function trail_curve(s, budget)
+    local n = s.n
+    local eps0 = S.l_prec or 0.3
+    local tc = s.tc
+    if tc and tc.n == n and tc.budget == budget and tc.eps == eps0 and tc.fin == s.fin then
+        return tc.curve
+    end
+    -- во время записи не перестраиваем кривую каждый тик (форма "плавала" и мерцала):
+    -- обновляем только когда накопилось достаточно новых точек
+    if tc and state == "recording" and s == slots[rec_slot] and tc.budget == budget
+        and tc.eps == eps0 and n >= tc.n and n - tc.n < 15 then
+        return tc.curve
+    end
+    local eps = math.max(0.01, eps0)
+    -- опорных точек не больше 40% бюджета, остальное уходит на плавность между ними
+    local ctrl_cap = math.max(2, math.floor(budget * 0.4))
+    local list = rdp_keep(s, eps, ctrl_cap)
+    local guard = 0
+    while not list and guard < 30 do
+        eps = eps * 1.6
+        list = rdp_keep(s, eps, ctrl_cap)
+        guard = guard + 1
+    end
+    if not list then list = { 1, n } end
+    local curve = build_curve(s, list, budget)
+    s.tc = { n = n, budget = budget, eps = eps0, fin = s.fin, curve = curve }
+    return curve
+end
+
+-- одна непрерывная гладкая кривая. Субпиксельные отрезки пропускаются (именно они
+-- давали мерцание и яркие точки на стыках), общее число линий за кадр ограничено.
+local trail_cmds = 0
+local TRAIL_CMD_CAP = 380            -- recorder v10 value; real limit is the shared draw budget (DB)
+local function draw_trail(s, budget, a)
+    if s.n < 2 then return end
+    local cv = trail_curve(s, budget)
+    local lx, ly = nil, nil
+    for k = 1, cv.n do
+        local sx, sy, on = project(s, cv.x[k], cv.y[k], cv.z[k])
+        if on then
+            if not lx then
+                lx, ly = sx, sy
+            else
+                local dx, dy = sx - lx, sy - ly
+                if dx * dx + dy * dy >= 4 or k == cv.n then
+                    if trail_cmds >= TRAIL_CMD_CAP or DB.used >= DB.cap then return end
+                    draw.line(lx, ly, sx, sy, S.l_r, S.l_g, S.l_b, a, S.l_thick)
+                    trail_cmds = trail_cmds + 1
+                    lx, ly = sx, sy
+                end
+            end
+        else
+            lx, ly = nil, nil
+        end
+    end
+end
+
+local function active_slot()
+    if state == "recording" then return rec_slot end
+    if state == "playing" then return play_slot end
+    return cur
+end
+
+-- ---------- надпись внизу слева (плавное появление / исчезновение) ----------
+local ov_a = 0                       -- текущая прозрачность 0..1
+local ov_text, ov_r, ov_g, ov_b = "", 255, 255, 255
+local ov_rec = false
+local ov_last = now_t()
+
+local function draw_status_overlay()
+    local now = now_t()
+    local dt = math.min(0.1, now - ov_last)
+    ov_last = now
+
+    local target = 0
+    if S.ov_on and state ~= "idle" then
+        target = 1
+        local act = active_slot()
+        if state == "recording" then
+            ov_rec = true
+            ov_r, ov_g, ov_b = 255, 70, 70
+            ov_text = string.format("%s  %.1fs  #%d",
+                S.ov_ru and "ЗАПИСЬ" or "RECORDING", now - rec_start, act)
+        else
+            ov_rec = false
+            ov_r, ov_g, ov_b = 80, 255, 130
+            ov_text = string.format("%s  %.1fs  #%d",
+                S.ov_ru and "ВОСПРОИЗВЕДЕНИЕ" or "PLAYBACK", play_t, act)
+        end
+    end
+
+    -- экспоненциальное сглаживание: одинаково плавно при любом fps
+    local k = 1 - math.exp(-dt * 7)
+    ov_a = ov_a + (target - ov_a) * k
+    if ov_a < 0.01 then return end
+
+    local a = math.floor(255 * ov_a)
+    local _, sh = draw.screen_size()
+    local sc = S.ov_scale
+    local x = math.floor(S.ov_x - (1 - ov_a) * 40 + 0.5)   -- лёгкий выезд слева (целые px)
+    local y = sh - S.ov_y
+
+    if ov_rec then
+        local pulse = 0.65 + 0.35 * math.sin(now * 6)
+        draw.circle(math.floor(x + 6 * sc + 0.5), math.floor(y + 7 * sc + 0.5), math.floor(5 * sc + 0.5), ov_r, ov_g, ov_b,
+            math.floor(a * pulse), true)
+    else
+        -- значок "play": маленький треугольник из линий
+        local cx, cy, h = x + 6 * sc, y + 7 * sc, 5 * sc
+        draw.line(cx - h * 0.6, cy - h, cx - h * 0.6, cy + h, ov_r, ov_g, ov_b, a, 2)
+        draw.line(cx - h * 0.6, cy - h, cx + h, cy, ov_r, ov_g, ov_b, a, 2)
+        draw.line(cx - h * 0.6, cy + h, cx + h, cy, ov_r, ov_g, ov_b, a, 2)
+    end
+    draw.text(x + 20 * sc, y, ov_text, ov_r, ov_g, ov_b, a, sc)
+end
+
+-- ---------- экран загрузки ----------
+local function clamp01(v)
+    if v < 0 then return 0 elseif v > 1 then return 1 end
+    return v
+end
+
+-- залитый прямоугольник из широких горизонтальных линий (доступна только draw.line)
+-- Координаты и толщина всегда целые и чётные: нет полупиксельных швов и мерцания,
+-- линии не перекрываются, поэтому полупрозрачность ложится ровно.
+local function fill_rect(x, y, w, h, r, g, b, a)
+    if a <= 0 then return end
+    x, w = math.floor(x), math.floor(w)
+    local step = 96
+    local yy = math.floor(y)
+    local y_end = yy + math.floor(h)
+    while yy < y_end do
+        local th = math.min(step, y_end - yy)
+        if th % 2 == 1 then th = th + 1 end
+        draw.line(x, yy + math.floor(th / 2), x + w, yy + math.floor(th / 2), r, g, b, a, th)
+        yy = yy + th
+    end
+end
+
+local function lerp(a, b, t) return a + (b - a) * t end
+local function rnd(v) return math.floor(v + 0.5) end
+local function ease(x) x = clamp01(x); return x * x * (3 - 2 * x) end
+
+-- двухсегментная нога/рука: возвращает колено и (возможно, укороченную) конечную точку
+local function ik2(hx, hy, fx, fy, l1, l2)
+    local dx, dy = fx - hx, fy - hy
+    local d = math.sqrt(dx * dx + dy * dy)
+    if d < 1e-3 then d = 1e-3; dy = 1e-3 end
+    local maxd = l1 + l2 - 0.01
+    if d > maxd then
+        fx, fy = hx + dx / d * maxd, hy + dy / d * maxd
+        dx, dy, d = fx - hx, fy - hy, maxd
+    end
+    local ux, uy = dx / d, dy / d
+    local aa = (l1 * l1 - l2 * l2 + d * d) / (2 * d)
+    local hh = math.sqrt(math.max(0, l1 * l1 - aa * aa))
+    -- колено смотрит вперёд (+x)
+    return hx + ux * aa + uy * hh, hy + uy * aa - ux * hh, fx, fy
+end
+
+-- ---------- отрисовка бойца по готовой позе ----------
+-- Собственный силуэт (не копия чужого рисунка): каска, рюкзак, толстые конечности, ботинки, пистолет.
+-- P: hx,hy (таз), lean (наклон корпуса), f1x..f2y (ступни), th1/th2 + bd1/bd2 (руки), s (масштаб),
+--    flip = -1 зеркалит, nogun = true убирает пистолет, shoot = true рисует вспышку выстрела.
+-- Все координаты целые: без швов и мерцания. Конечности = толстая линия + кружок на суставе.
+local function render_stick(P, a, r, g, b)
+    local s = P.s
+    local L, T, U = 13 * s, 20 * s, 9 * s
+    local hx, hy = P.hx, P.hy
+    local m = P.flip or 1                       -- -1: зеркально (смотрит влево)
+    local function MX(x) return rnd(hx + m * (x - hx)) end
+    local function ln(x1, y1, x2, y2, al, thk)
+        draw.line(MX(x1), rnd(y1), MX(x2), rnd(y2), r, g, b, al, math.max(2, rnd(thk)))
+    end
+    local function dot(x, y, rad, al)
+        draw.circle(MX(x), rnd(y), math.max(1, rnd(rad)), r, g, b, al, true)
+    end
+    local function limb(x1, y1, x2, y2, al, thk)      -- толстый сегмент с круглыми концами
+        ln(x1, y1, x2, y2, al, thk)
+        dot(x2, y2, thk / 2, al)
+    end
+
+    local sn, cs = math.sin(P.lean), math.cos(P.lean)
+    local sx, sy = hx + sn * T, hy - cs * T            -- плечи
+    local fwx, fwy = cs, sn                            -- вперёд (перпендикуляр к корпусу)
+    local hl = P.lean * 0.8 + (P.hturn or 0.1)
+    local headx, heady = sx + math.sin(hl) * 10 * s, sy - math.cos(hl) * 10 * s
+
+    local k1x, k1y, e1x, e1y = ik2(hx, hy, P.f1x, P.f1y, L, L)
+    local k2x, k2y, e2x, e2y = ik2(hx, hy, P.f2x, P.f2y, L, L)
+
+    local function arm(th, bend)
+        local ex, ey = sx + math.sin(th) * U, sy + math.cos(th) * U
+        return ex, ey, ex + math.sin(th + bend) * U, ey + math.cos(th + bend) * U
+    end
+    local ae1x, ae1y, ah1x, ah1y = arm(P.th1, P.bd1 or 0.6)
+    local ae2x, ae2y, ah2x, ah2y = arm(P.th2, P.bd2 or 0.5)
+
+    local da = math.floor(a * 0.55)                    -- дальние конечности темнее
+    -- дальняя нога и рука
+    limb(hx, hy, k2x, k2y, da, 5.2 * s)
+    limb(k2x, k2y, e2x, e2y, da, 4.4 * s)
+    ln(e2x, e2y, e2x + 4 * s, e2y, da, 3.4 * s)        -- ботинок
+    limb(sx, sy, ae2x, ae2y, da, 3.6 * s)
+    limb(ae2x, ae2y, ah2x, ah2y, da, 3.2 * s)
+
+    -- рюкзак (за спиной) и корпус
+    local bx1, by1 = hx + (sx - hx) * 0.22 - fwx * 5.5 * s, hy + (sy - hy) * 0.22 - fwy * 5.5 * s
+    local bx2, by2 = hx + (sx - hx) * 0.92 - fwx * 6.5 * s, hy + (sy - hy) * 0.92 - fwy * 6.5 * s
+    limb(bx1, by1, bx2, by2, a, 7.5 * s)
+    limb(hx, hy, sx, sy, a, 9 * s)
+    dot(hx, hy, 4.8 * s, a)
+
+    -- ближняя нога
+    limb(hx, hy, k1x, k1y, a, 5.6 * s)
+    limb(k1x, k1y, e1x, e1y, a, 4.8 * s)
+    ln(e1x, e1y, e1x + 5 * s, e1y, a, 3.8 * s)         -- ботинок
+
+    -- голова: шея, лицо, каска с козырьком
+    ln(sx, sy, headx, heady, a, 4 * s)
+    dot(headx, heady, 5.6 * s, a)
+    dot(headx - fwx * 0.8 * s, heady - 2.2 * s, 6.6 * s, a)
+    ln(headx, heady - 3 * s, headx + 6.5 * s, heady - 2.2 * s, a, 2.4 * s)
+
+    -- ближняя рука; в ней пистолет вдоль предплечья
+    limb(sx, sy, ae1x, ae1y, a, 3.8 * s)
+    limb(ae1x, ae1y, ah1x, ah1y, a, 3.4 * s)
+    if not P.nogun then
+        local dx, dy = ah1x - ae1x, ah1y - ae1y
+        local dl = math.sqrt(dx * dx + dy * dy)
+        if dl < 1e-3 then dl = 1e-3 end
+        dx, dy = dx / dl, dy / dl
+        local gx, gy = ah1x + dx * 8.5 * s, ah1y + dy * 8.5 * s
+        ln(ah1x, ah1y, gx, gy, a, 3 * s)               -- ствол и затвор
+        ln(ah1x, ah1y, ah1x - dy * 3 * s, ah1y + dx * 3 * s + 2.5 * s, a, 2.6 * s)  -- рукоять
+        if P.shoot then
+            local fl = math.floor(a * 0.9)
+            draw.line(MX(gx + dx * 2 * s), rnd(gy + dy * 2 * s), MX(gx + dx * 11 * s), rnd(gy + dy * 11 * s), 255, 230, 120, fl, 3)
+            draw.line(MX(gx + dx * 2 * s), rnd(gy + dy * 2 * s), MX(gx + dx * 7 * s - dy * 5 * s), rnd(gy + dy * 7 * s + dx * 5 * s), 255, 200, 90, fl, 2)
+            draw.line(MX(gx + dx * 2 * s), rnd(gy + dy * 2 * s), MX(gx + dx * 7 * s + dy * 5 * s), rnd(gy + dy * 7 * s - dx * 5 * s), 255, 200, 90, fl, 2)
+        end
+    end
+end
+
+-- ---------- загрузка: паркур (прыжок -> EDGEBUG -> PIXELSURF) ----------
+-- Сценарий (дизайн-время 0..6 с): разбег по платформе -> прыжок на уступ -> задеваем угол (EDGEBUG: скорость
+-- падения обнуляется, горизонтальная сохраняется и растёт) -> скольжение по уступу -> прыжок на рампу ->
+-- PIXELSURF (скольжение по рампе в воздухе, скорость растёт) -> вылет с рампы -> приземление и финиш.
+-- Всё считается аналитически от времени (mov), силуэт собирается из render_stick: можно листать вперёд-назад.
+local TL = 6.0
+local GV = 420                                   -- условная гравитация сцены (ед/с^2)
+local H1, HL = 54, 24                            -- высота платформы и уступа
+local RX0, RH0, RX1, RH1 = 0.62, 56, 0.86, 8     -- рампа: верх (x, h) и низ
+local X_P1, X_L0, X_L1 = 0.24, 0.38, 0.54        -- конец платформы, начало и конец уступа
+local T_EB, T_PS, T_FL, T_LAND = 1.8, 3.1, 4.1, 4.55
+local PH = { { "run", 0 }, { "jump", 1.0 }, { "eb", T_EB }, { "jump2", 2.5 }, { "surf", T_PS },
+             { "fly", T_FL }, { "skid", T_LAND }, { "idle", T_LAND + 0.8 } }
+
+local function ramp_h(x) return RH0 + (RH1 - RH0) * clamp01((x - RX0) / (RX1 - RX0)) end
+
+-- положение ступней: x (доля ширины сцены), h (высота), фаза, вертикальная скорость
+local function mov(ts)
+    local x, h, ph, vy
+    if ts < 1.0 then
+        ph, x, h, vy = "run", 0.03 + 0.19 * ts, H1, 0
+    elseif ts < T_EB then
+        local tau = ts - 1.0
+        ph, x = "jump", 0.22 + 0.16 * tau / 0.8
+        h, vy = H1 + 130.5 * tau - 0.5 * GV * tau * tau, 130.5 - GV * tau
+    elseif ts < 2.5 then
+        local tau = ts - T_EB
+        ph, x = "eb", X_L0 + (X_L1 - X_L0) * tau / 0.7
+        h, vy = HL + 3.5 * math.sin(clamp01(tau / 0.3) * math.pi), 0
+    elseif ts < T_PS then
+        local tau = ts - 2.5
+        ph, x = "jump2", X_L1 + (0.665 - X_L1) * tau / 0.6
+        h, vy = HL + 164.3 * tau - 0.5 * GV * tau * tau, 164.3 - GV * tau
+    elseif ts < T_FL then
+        local u = (ts - T_PS) / (T_FL - T_PS)
+        ph, x = "surf", 0.665 + (RX1 - 0.665) * (0.35 * u + 0.65 * u * u)
+        h, vy = ramp_h(x), 0
+    elseif ts < T_LAND then
+        local tau = ts - T_FL
+        ph, x = "fly", RX1 + 0.10 * tau / 0.45
+        h, vy = RH1 + 76.7 * tau - 0.5 * GV * tau * tau, 76.7 - GV * tau
+    else
+        local v = clamp01((ts - T_LAND) / 0.8)
+        ph, x, h, vy = (v < 1) and "skid" or "idle", 0.96 + 0.025 * (1 - (1 - v) * (1 - v)), 0, 0
+    end
+    if h < 0 then h = 0 end
+    return x, h, ph, vy
+end
+
+-- скорость для подписи (как в HUD)
+local function spd_at(ts)
+    if ts < T_EB then return 250 end
+    if ts < T_PS then return 250 + 36 * ease((ts - T_EB) / 0.35) end
+    if ts < T_FL then return 286 + 130 * ease((ts - T_PS) / (T_FL - T_PS)) end
+    if ts < T_LAND then return 416 - 16 * (ts - T_FL) / 0.45 end
+    return 400 * (1 - ease((ts - T_LAND) / 0.8))
+end
+
+local function mix_pose(A, B, t)
+    local out = {}
+    for k, v in pairs(B) do
+        if type(v) == "number" and type(A[k]) == "number" then out[k] = A[k] + (v - A[k]) * t else out[k] = v end
+    end
+    return out
+end
+
+-- форма тела для каждой фазы (в координатах относительно точки опоры fx_, fy_)
+local function shape(ph, ts, fx_, fy_, vy, cs, dirx, diry)
+    local P = { s = cs, nogun = true, hturn = 0.1 }
+    local rp = ts * 11
+    local sn, cn = math.sin(rp), math.cos(rp)
+    local function run_p(amp, lean)
+        local R = { s = cs, nogun = true, hturn = 0.1, lean = lean }
+        R.hx, R.hy = fx_, fy_ - 22.5 * cs - math.abs(sn) * 1.4 * cs * amp
+        R.f1x, R.f1y = fx_ + 12 * amp * sn * cs, fy_ - 8.5 * amp * math.max(0, cn) * cs
+        R.f2x, R.f2y = fx_ - 12 * amp * sn * cs, fy_ - 8.5 * amp * math.max(0, -cn) * cs
+        R.th1, R.bd1 = -0.9 * amp * sn + 0.1, 0.9
+        R.th2, R.bd2 = 0.9 * amp * sn + 0.1, 0.9
+        return R
+    end
+    if ph == "run" then
+        return run_p(1, 0.38)
+    elseif ph == "jump" or ph == "jump2" or ph == "fly" then
+        local k = clamp01((1 - vy / 130) / 2)           -- 0: набираем высоту, 1: падаем
+        P.hx, P.hy = fx_, fy_ - 21 * cs
+        P.lean = lerp(0.22, 0.5, k)
+        P.f1x, P.f1y = fx_ + lerp(10, 6, k) * cs, fy_ - lerp(9, 0, k) * cs
+        P.f2x, P.f2y = fx_ - lerp(7, 5, k) * cs, fy_ - lerp(4, 1, k) * cs
+        P.th1, P.bd1 = lerp(2.4, 1.3, k), 0.5
+        P.th2, P.bd2 = lerp(1.9, -0.9, k), 0.5
+        return P
+    elseif ph == "eb" then
+        local tau = ts - T_EB
+        local sq = math.exp(-tau * 12)                  -- амортизация в момент удара об угол
+        P.hx, P.hy = fx_, fy_ - (21 - 5 * sq) * cs
+        P.lean = 0.5
+        P.f1x, P.f1y = fx_ + 10 * cs, fy_
+        P.f2x, P.f2y = fx_ - 9 * cs, fy_ - 2 * cs
+        P.th1, P.bd1 = -0.9, 0.4
+        P.th2, P.bd2 = -0.5, 0.4
+        return mix_pose(P, run_p(1, 0.4), ease((tau - 0.25) / 0.35))
+    elseif ph == "surf" then
+        local bob = math.sin(ts * 17) * 1.2 * cs
+        local sw_ = math.sin(ts * 9) * 0.12
+        P.hx, P.hy = fx_ - cs, fy_ - 19 * cs - bob
+        P.lean = 0.22
+        P.f1x, P.f1y = fx_ + dirx * 8 * cs, fy_ + diry * 8 * cs - 1.5 * cs
+        P.f2x, P.f2y = fx_ - dirx * 9 * cs, fy_ - diry * 9 * cs - 1.5 * cs
+        P.th1, P.bd1 = 1.45 + sw_, 0.35
+        P.th2, P.bd2 = -1.15 - sw_, 0.35
+        return P
+    elseif ph == "skid" then
+        local tau = ts - T_LAND
+        local v = clamp01(tau / 0.8)
+        local R = run_p(1 - v * 0.9, lerp(0.4, 0.1, v))
+        R.hy = R.hy + 4 * cs * math.exp(-tau * 10)      -- приседание при приземлении
+        return R
+    end
+    -- idle: финиш, рука вверх
+    P.hx, P.hy = fx_, fy_ - 25 * cs + math.sin(ts * 3) * 0.6 * cs
+    P.lean = 0.04
+    P.f1x, P.f1y = fx_ + 4 * cs, fy_
+    P.f2x, P.f2y = fx_ - 4 * cs, fy_
+    P.th1, P.bd1 = 2.7 + math.sin(ts * 8) * 0.15, 0.3
+    P.th2, P.bd2 = -0.05, 0.4
+    return P
+end
+
+local function stage_pose(ts, X, Y, cs, dirx, diry)
+    local x, h, ph, vy = mov(ts)
+    local fx_, fy_ = X(x), Y(h)
+    local idx = 1
+    for i = 1, #PH do if ts >= PH[i][2] then idx = i end end
+    local P = shape(PH[idx][1], ts, fx_, fy_, vy, cs, dirx, diry)
+    if idx > 1 then
+        local k = (ts - PH[idx][2]) / 0.09                -- короткое смешивание поз на стыке фаз
+        if k < 1 then P = mix_pose(shape(PH[idx - 1][1], ts, fx_, fy_, vy, cs, dirx, diry), P, ease(k)) end
+    end
+    return P
+end
+
+local function draw_parkour(ts, fade, sw, cx, gy, s)
+    local bw = math.min(620, sw * 0.82)
+    local bx = rnd(cx - bw / 2)
+    local cs = s * 0.95
+    local function fa(v) return math.floor(v * fade) end
+    local function X(ff) return bx + bw * ff end
+    local function Y(h) return gy - h * s end
+    local x, h, ph, vy = mov(ts)
+    local px_, py_ = X(x), Y(h)
+    local sp = math.floor(spd_at(ts) + 0.5)
+
+    -- наклон рампы (экранный)
+    local ddx, ddy = X(RX1) - X(RX0), Y(RH1) - Y(RH0)
+    local dl = math.sqrt(ddx * ddx + ddy * ddy)
+    local dirx, diry = ddx / dl, ddy / dl
+
+    -- пол: пройденная часть ярче
+    draw.line(rnd(X(-0.05)), gy, rnd(X(1.04)), gy, 255, 255, 255, fa(40), 2)
+    if px_ > X(-0.05) then draw.line(rnd(X(-0.05)), gy, rnd(px_), gy, 90, 200, 255, fa(200), 2) end
+
+    -- платформа и уступ
+    local function block(x0, x1, hh)
+        local l, r_, top = rnd(X(x0)), rnd(X(x1)), rnd(Y(hh))
+        draw.rect(l, top, r_ - l, gy - top, 255, 255, 255, fa(22), true, 0)
+        draw.line(l, top, r_, top, 255, 255, 255, fa(210), 3)
+        draw.line(l, top, l, gy, 255, 255, 255, fa(60), 2)
+        draw.line(r_, top, r_, gy, 255, 255, 255, fa(60), 2)
+    end
+    block(-0.05, X_P1, H1)
+    block(X_L0, X_L1, HL)
+
+    -- рампа (плита + штриховка), верхняя кромка голубая
+    local rx0, ry0, rx1, ry1 = rnd(X(RX0)), rnd(Y(RH0)), rnd(X(RX1)), rnd(Y(RH1))
+    for i = 0, 6 do
+        local f = i / 6
+        local hx_, hy_ = rnd(rx0 + (rx1 - rx0) * f), rnd(ry0 + (ry1 - ry0) * f)
+        draw.line(hx_, hy_, hx_, gy, 255, 255, 255, fa(16), 2)
+    end
+    local th = math.max(2, rnd(9 * s))
+    draw.line(rx0, rnd(ry0 + th / 2), rx1, rnd(ry1 + th / 2), 255, 255, 255, fa(38), th)
+    draw.line(rx0, ry0, rx1, ry1, 90, 210, 255, fa(220), 3)
+
+    -- финишный флажок
+    local done = ts > T_LAND + 0.8
+    local fr, fg, fb = 255, 255, 255
+    if done then fr, fg, fb = 120, 255, 160 end
+    local fx0, ftop = rnd(X(1.03)), rnd(gy - 30 * s)
+    local fl = fa(done and 230 or 90)
+    draw.line(fx0, gy, fx0, ftop, fr, fg, fb, fl, 2)
+    draw.line(fx0, ftop, fx0 + rnd(14 * s), rnd(ftop + 5 * s), fr, fg, fb, fl, 2)
+    draw.line(fx0 + rnd(14 * s), rnd(ftop + 5 * s), fx0, rnd(ftop + 10 * s), fr, fg, fb, fl, 2)
+
+    -- след движения: белый, на уступе янтарный, на рампе голубой
+    local lx, ly
+    for k = 14, 0, -1 do
+        local tk = ts - k * 0.03
+        if tk >= 0 then
+            local xk, hk, phk = mov(tk)
+            local sx_, sy_ = rnd(X(xk)), rnd(Y(hk + 20.9))
+            if lx and (math.abs(sx_ - lx) + math.abs(sy_ - ly)) > 1 and phk ~= "idle" then
+                local age = k / 14
+                local r, g, b, a = 255, 255, 255, 90
+                if phk == "surf" then r, g, b, a = 90, 210, 255, 190
+                elseif phk == "eb" then r, g, b, a = 255, 190, 70, 190 end
+                draw.line(lx, ly, sx_, sy_, r, g, b, fa(a * (1 - age)), 2 + rnd((1 - age) * 2))
+            end
+            lx, ly = sx_, sy_
+        end
+    end
+
+    -- пыль при беге
+    if ph == "run" and ts > 0.15 then
+        for i = 0, 2 do
+            local k = ((ts * 5 + i / 3) % 1)
+            draw.circle(rnd(px_ - (6 + k * 26) * s), rnd(py_ - (1 + k * 5) * s), math.max(1, rnd((1 + k * 2.2) * s * 0.7)),
+                200, 220, 255, fa(110 * (1 - k)), true)
+        end
+    end
+
+    -- линии скорости над головой при быстром падении (перед EDGEBUG)
+    if ph == "jump" and vy < -60 then
+        local len = math.min(34, -vy / 6) * s
+        local a = fa(math.min(210, -vy))
+        for i = -1, 1 do
+            local lxp = rnd(px_ + i * 6 * s)
+            draw.line(lxp, rnd(py_ - 62 * s - len), lxp, rnd(py_ - 62 * s), 255, 130, 130, a, 2)
+        end
+    end
+
+    -- боец
+    render_stick(stage_pose(ts, X, Y, cs, dirx, diry), fa(255), 255, 255, 255)
+
+    -- EDGEBUG: вспышка на углу, надпись, vy
+    local age = ts - T_EB
+    local cxp, cyp = rnd(X(X_L0)), rnd(Y(HL))
+    if age > -0.3 and age < 1.2 then
+        local pulse = 0.5 + 0.5 * math.sin(ts * 14)
+        draw.circle(cxp, cyp, rnd(3 * s), 255, 200, 90, fa(age < 0 and 200 * pulse or 255), true)       -- угол (цель)
+    end
+    if age >= 0 and age < 1.1 then
+        local k = clamp01(age / 0.45)
+        if k < 1 then
+            draw.circle(cxp, cyp, rnd((4 + 34 * k) * s), 255, 200, 90, fa(230 * (1 - k)), false, 2.4)
+            for i = 0, 9 do
+                local an = -math.pi * (0.1 + 0.8 * i / 9)
+                local r1, r2 = (6 + 22 * k) * s, (12 + 40 * k) * s
+                draw.line(rnd(cxp + math.cos(an) * r1), rnd(cyp + math.sin(an) * r1),
+                    rnd(cxp + math.cos(an) * r2), rnd(cyp + math.sin(an) * r2), 255, 220, 120, fa(230 * (1 - k)), 2)
+            end
+        end
+        local ta = clamp01(age / 0.12) * (1 - clamp01((age - 0.75) / 0.35))
+        if ta > 0.01 then
+            local tx, ty = cxp - rnd(34 * s), rnd(cyp - 70 * s - age * 14 * s)
+            draw.text(tx + 2, ty + 2, "EDGEBUG", 0, 0, 0, fa(190 * ta), 1.9, true)
+            draw.text(tx, ty, "EDGEBUG", 255, 200, 90, fa(255 * ta), 1.9, true)
+        end
+    end
+    if ts > 1.45 and ts < 2.4 then
+        local ta = clamp01((ts - 1.45) / 0.1) * (1 - clamp01((ts - 2.2) / 0.2))
+        local txt, r, g, b = "vy " .. rnd(vy), 255, 120, 120
+        if ts >= T_EB then txt, r, g, b = "vy 0", 120, 255, 160 end
+        draw.text(rnd(px_ + 34 * s), rnd(py_ - 14 * s), txt, r, g, b, fa(235 * ta), 1.0, true)
+    end
+
+    -- PIXELSURF: кольцо в точке контакта, искры, полосы скорости, надпись
+    local pa = ts - T_PS
+    if pa >= 0 and pa < 1.3 then
+        local cx2, cy2 = rnd(X(0.665)), rnd(Y(ramp_h(0.665)))
+        local k = clamp01(pa / 0.45)
+        if k < 1 then
+            draw.circle(cx2, cy2, rnd((4 + 30 * k) * s), 90, 210, 255, fa(230 * (1 - k)), false, 2.4)
+            draw.circle(cx2, cy2, rnd((2 + 16 * k) * s), 255, 255, 255, fa(170 * (1 - k)), false, 1.4)
+        end
+        local ta = clamp01(pa / 0.12) * (1 - clamp01((pa - 0.9) / 0.4))
+        if ta > 0.01 then
+            local tx, ty = rnd(X(0.66)), rnd(Y(RH0 + 54) - pa * 10 * s)
+            draw.text(tx + 2, ty + 2, "PIXELSURF", 0, 0, 0, fa(190 * ta), 1.9, true)
+            draw.text(tx, ty, "PIXELSURF", 90, 210, 255, fa(255 * ta), 1.9, true)
+        end
+    end
+    if ph == "surf" then
+        for i = 0, 7 do
+            local life = (ts * 6 + i / 8) % 1
+            local sd = math.sin(i * 12.9898) * 43758.5453
+            sd = sd - math.floor(sd)
+            local back = life * (24 + 26 * sd) * s
+            local off = (sd - 0.5) * 14 * s * life
+            local sx_ = px_ - dirx * back + diry * off
+            local sy_ = py_ - diry * back - dirx * off - life * life * 14 * s
+            draw.line(rnd(sx_), rnd(sy_), rnd(sx_ - dirx * 4 * s), rnd(sy_ - diry * 4 * s), 170, 235, 255, fa(255 * (1 - life)), 2)
+        end
+        for i = 1, 3 do
+            local o = (i - 2) * 7 * s
+            local l0, l1 = (24 + i * 6) * s, (60 + i * 10) * s
+            draw.line(rnd(px_ - dirx * l1 + diry * o), rnd(py_ - diry * l1 - dirx * o),
+                rnd(px_ - dirx * l0 + diry * o), rnd(py_ - diry * l0 - dirx * o), 120, 215, 255, fa(90), 2)
+        end
+    end
+
+    -- приземление: пыль в стороны
+    local da = ts - T_LAND
+    if da >= 0 and da < 0.5 then
+        local fr_ = da / 0.5
+        for q = -1, 1, 2 do
+            draw.circle(rnd(px_ + q * (8 + 22 * fr_) * s * 0.7), rnd(gy - (2 + 3 * fr_) * s),
+                math.max(1, rnd((2 + 3 * fr_) * s * 0.7)), 200, 220, 255, fa(150 * (1 - fr_)), true)
+        end
+    end
+    -- финиш: искры вокруг флажка
+    local fa_ = ts - (T_LAND + 0.8)
+    if fa_ >= 0 and fa_ < 0.6 then
+        local k = fa_ / 0.6
+        for i = 0, 7 do
+            local an = i * 0.785 + 0.2
+            draw.line(rnd(fx0 + math.cos(an) * (8 + 26 * k) * s), rnd(ftop + math.sin(an) * (8 + 26 * k) * s),
+                rnd(fx0 + math.cos(an) * (14 + 34 * k) * s), rnd(ftop + math.sin(an) * (14 + 34 * k) * s),
+                120, 255, 160, fa(230 * (1 - k)), 2)
+        end
+    end
+
+    -- подпись скорости под сценой
+    local mixk = clamp01((sp - 250) / 150)
+    draw.text(rnd(X(0.08)), rnd(gy + 24 * s), "speed " .. sp, math.floor(lerp(235, 90, mixk)), math.floor(lerp(235, 210, mixk)),
+        255, fa(220), 1.0, true)
+end
+
+local function draw_splash()
+    if ld_done and now_t() - ld_done > 3.6 then return end   -- анимация закончена
+    local now = now_t()
+    if not ld_start then ld_start = now end
+    local t = now - ld_start
+    local sw, sh = draw.screen_size()
+
+    local u = clamp01(t / LOAD_DUR)
+    ld_pct = u * 100
+    if u >= 1 and not ld_done then
+        ld_done = now
+        loaded = true
+    end
+    local td = ld_done and (now - ld_done) or nil     -- время после 100%
+
+    -- затемнение: один слой без швов
+    local bg = clamp01(t / 0.5)
+    if td then bg = bg * (1 - clamp01((td - 2.9) / 0.7)) end
+    fill_rect(0, 0, sw, sh, 18, 22, 38, math.floor(220 * bg))
+
+    local cx, cy = rnd(sw / 2), rnd(sh / 2)
+    local s = math.max(1.2, sh / 540)
+    local gy = rnd(cy + 50 * s)
+
+    -- HELLO
+    local hello = clamp01((t - 0.25) / 1.0)
+    if td then hello = hello * (1 - clamp01(td / 0.35)) end
+    if hello > 0.01 then
+        local rise = (1 - hello) * 12
+        draw.text(cx, rnd(gy - 150 * s + rise), "hello", 255, 255, 255, math.floor(255 * hello), 3.2, true)
+    end
+
+    local fade = bg
+    if td then fade = fade * (1 - clamp01(td / 0.35)) end
+    if fade > 0.01 then
+        local ts = u * TL                              -- дизайн-время 0..TL
+        local function fa(v) return math.floor(v * fade) end
+        draw_parkour(ts, fade, sw, cx, gy, s)
+        draw.text(cx, rnd(gy + 24 * s), math.floor(ld_pct) .. "%", 255, 255, 255, fa(220), 1.4, true)
+    end
+
+    -- в конце большой стикмен выглядывает с правого края и машет рукой
+    if td then
+        local pe = ease((td - 0.7) / 0.6)
+        local pr = ease((td - 2.9) / 0.6)
+        local vis = pe * (1 - pr)
+        if vis > 0.01 then
+            local sb = s * 2.4
+            local Lb = 13 * sb
+            local wv = ease((td - 1.1) / 0.3)
+            local w = 0.6 * math.sin((td - 1.3) * 7)
+            local hx = sw + rnd(8 * sb + (1 - vis) * 55 * sb)
+            local hy = cy + rnd(25 * sb)
+            local P = { hx = hx, hy = hy, s = sb, flip = -1, lean = 0.9, hturn = 0.1, nogun = true,
+                        th1 = lerp(0.2, 2.1, wv), bd1 = lerp(0.3, math.pi + w - 2.1, wv),
+                        th2 = -0.4, bd2 = 0.3,
+                        f1x = hx + 5 * sb, f1y = hy + 2 * Lb * 0.97,
+                        f2x = hx - 5 * sb, f2y = hy + 2 * Lb * 0.97 }
+            render_stick(P, 255, 255, 255)
+        end
+    end
+
+    -- welcome to demiaware + небольшая вспышка (масштабы текста постоянные, меняется только прозрачность)
+    if td then
+        local tw = td - 0.3
+        local wa = clamp01(tw / 0.25)
+        wa = wa * (1 - clamp01((td - 2.5) / 0.7))
+        if wa > 0.01 then
+            local ty = rnd(gy - 70 * s)
+            local fl = clamp01(1 - tw / 0.55)
+            fl = fl * fl
+            local rise = rnd((1 - clamp01(tw / 0.5)) * 10)
+            local rr = math.floor(lerp(120, 255, fl))
+            local gg = math.floor(lerp(230, 255, fl))
+            local bb = math.floor(lerp(160, 255, fl))
+
+            if tw >= 0 and fl > 0.01 then
+                fill_rect(0, ty - 36, sw, 72, 255, 255, 255, math.floor(38 * fl * wa))
+                local glow = { 2.6, 2.8, 3.0 }
+                for i = 1, 3 do
+                    draw.text(cx, ty + rise, "welcome to demiaware", 160, 255, 200,
+                        math.floor(70 * fl * wa / i), glow[i], true)
+                end
+                local e = clamp01(tw / 0.5)
+                local rad1 = 30 + 230 * (1 - (1 - e) ^ 2)
+                for i = 0, 13 do
+                    local ang = i * (math.pi * 2 / 14) + 0.2
+                    local cs, sn = math.cos(ang), math.sin(ang)
+                    local r1 = rad1 * (0.55 + 0.45 * ((i % 3) / 2))
+                    local r2 = r1 + 26 * s * (1 - e)
+                    draw.line(rnd(cx + cs * r1), rnd(ty + sn * r1 * 0.45),
+                              rnd(cx + cs * r2), rnd(ty + sn * r2 * 0.45),
+                              220, 255, 235, math.floor(200 * fl * wa), 2)
+                end
+            end
+            draw.text(cx, ty + rise, "welcome to demiaware", rr, gg, bb, math.floor(255 * wa), 2.4, true)
+        end
+    end
+end
+
+-- ---------- прощание: стикмен выходит и машет рукой ----------
+local function draw_goodbye()
+    if not sd_start then return end
+    local now = now_t()
+    local t = now - sd_start
+    if t > 4.2 then return end
+    local sw, sh = draw.screen_size()
+
+    local fade_out = 1 - clamp01((t - 3.5) / 0.7)
+    local bg = clamp01(t / 0.45) * fade_out
+    fill_rect(0, 0, sw, sh, 18, 22, 38, math.floor(220 * bg))
+
+    local cx, cy = rnd(sw / 2), rnd(sh / 2)
+    local s = math.max(1.2, sh / 540)
+    local gy = rnd(cy + 25 * s)
+    local L = 13 * s
+
+    local a1 = clamp01((t - 0.3) / 0.8) * fade_out
+    if a1 > 0.01 then
+        draw.text(cx, rnd(gy - 110 * s + (1 - a1) * 12), "goodbye", 255, 255, 255, math.floor(255 * a1), 3.2, true)
+    end
+
+    -- стикмен выезжает снизу и машет
+    local e = clamp01((t - 0.5) / 0.6)
+    local ent = 1 - (1 - e) ^ 3
+    local sa = math.floor(255 * e * fade_out)
+    if sa > 0 then
+        local yoff = rnd((1 - ent) * 40 * s)
+        draw.line(cx - rnd(40 * s), gy + yoff + 4, cx + rnd(40 * s), gy + yoff + 4, 255, 255, 255,
+            math.floor(60 * e * fade_out), 2)
+        local wv = ease((t - 1.1) / 0.3)
+        local w = 0.6 * math.sin((t - 1.1) * 7)
+        local th1 = lerp(0.15, 2.1, wv)
+        local bd1 = lerp(0.3, math.pi + w - 2.1, wv)
+        local P = { hx = cx, hy = gy + yoff - 2 * L * 0.97 + 0.8 * s * math.sin(t * 3), s = s,
+                    lean = 0.0, hturn = 0.0, nogun = true,
+                    th1 = th1, bd1 = bd1, th2 = 0.15 + 0.05 * math.sin(t * 3), bd2 = 0.4,
+                    f1x = cx + 5 * s, f1y = gy + yoff, f2x = cx - 5 * s, f2y = gy + yoff }
+        render_stick(P, sa, 255, 255, 255)
+    end
+
+    local a2 = clamp01((t - 1.1) / 0.8) * fade_out
+    if a2 > 0.01 then
+        draw.text(cx, rnd(gy + 28 * s + (1 - a2) * 12), "see you later", 120, 230, 160, math.floor(255 * a2), 2.0, true)
+    end
+end
+
+local function draw_world()
+    trail_cmds = 0
+    if not powered or not loaded or not S.ready then return end
+
+    local act = active_slot()
+
+    local cnt = 0
+    for i = 1, NUM_SLOTS do
+        if slots[i].n > 1 and (S.show_all or i == act) then cnt = cnt + 1 end
+    end
+    local seg_each = math.max(30, math.floor(S.l_detail / math.max(1, cnt)))
+
+    if S.show_line then
+        for i = 1, NUM_SLOTS do
+            local s = slots[i]
+            if s.n > 1 and (S.show_all or i == act) then
+                local a_l = S.l_a
+                if i ~= act then a_l = math.floor(a_l * 0.5) end
+                draw_trail(s, seg_each, a_l)
+            end
+        end
+    end
+
+    if S.show_dot and state == "playing" and play_x then
+        local s = slots[play_slot]
+        local sx, sy, on = project(s, play_x, play_y, play_z)
+        if on then draw.circle(sx, sy, 5, 255, 255, 255, 255, true) end
+    end
+
+end
+
+-- каждая часть рисуется под pcall: ошибка в одной части не обрывает кадр,
+-- а её текст один раз показывается уведомлением (чтобы можно было сообщить)
+local draw_err_shown = {}
+local function safe_draw(name, fn)
+    local ok, e = pcall(fn)
+    if not ok and not draw_err_shown[name] then
+        draw_err_shown[name] = true
+        cheat.notify("draw error [" .. name .. "]: " .. tostring(e))
+    end
+end
+
+function REC.draw()
+    safe_draw("overlay", draw_status_overlay)
+    safe_draw("splash", draw_splash)
+    safe_draw("goodbye", draw_goodbye)
+    safe_draw("hud", mv_draw)
+    safe_draw("world", draw_world)      -- path trail goes last: it takes whatever budget is left
+end
+
+-- если чит вызывает хук выгрузки скрипта - хотя бы покажем прощание уведомлением
+-- (рисовать после выгрузки уже нельзя, для экрана прощания есть кнопка "Выключить рекордер")
+function on_unload()
+    pcall(camera.reset)
+    cheat.notify("goodbye, see you later")
+end
+on_script_unload = on_unload
+on_disable = on_unload
+on_shutdown = on_unload
+
+function REC.playing() return state == "playing" end
+
+end)
+if not rec_ok then print("RECORDER LOAD ERROR: " .. tostring(rec_e)) end
+
+-- ---------- physics state ----------
+local px, py, pz, pvy, php, pyaw = nil, nil, nil, 0, 100, nil
+local vx, vy, vz = 0, 0, 0
+local pt = cheat.time()
+local raw_spd, vis_spd, peak_spd, max_seen = 0, 0, 0, 0
+local ground, w_ground, takeoff_y = true, true, 0
+local apex_y, fallen, fall_pk = 0, false, 0
+local graze_t, graze_y, last_eb = 0, 0, 0
+local ps_t, is_ps = 0, false
+local lock_yaw, lock_pitch = nil, nil
+local eb_anim, ps_anim = 0, 0
+local s_dir, s_hold = 0, 0
+local ps_saved = {}
+local rising_until = 0
+local take = { x = 0, y = 0, z = 0, spd = 0 }
+local jstat = nil
+local best_dist = 0
+local eb_count, ps_count = 0, 0
+local last_notify = 0
+local cur_src, cur_yaw = 0, 0
+local last_err = nil
+local blue_amt, l_amt, r_amt = 0, 0, 0
+local vy_now = 0
+local land_why = "-"
+-- extra feature state
+local hist, hist_t = {}, 0
+local trail = {}
+local streak, best_streak, land_t, t_takeoff = 0, 0, 0, 0
+local air_frames, sync_frames, last_sync, last_air = 0, 0, 0, 0
+local sm_dyaw = 0
+local delta_ref, delta_t, delta_show = 0, 0, nil
+-- eb / ps detection state (one table: the main chunk is close to the 200-locals limit)
+local EV = { vh = {}, acc = 0, fast_t = -9, ps_miss = 0, ps_last = -9, eb_pend = nil, moved_t = 0, dbg = "-", ps_n = 0, ps_spd0 = 0, ps_dbg = "-" }
+local DBG = { h = {}, m = {} }   -- debug graph: vy samples and event marks
+local fx_trigger_ps = false
+-- сброс всего, что копится по кадрам: смерть, респавн, телепорт, смена источника позиции
+function EV.reset()
+  EV.vh, EV.eb_pend, EV.ps_n, EV.ps_miss, EV.acc, EV.fast_t = {}, nil, 0, 0, 0, -9
+  fallen, fall_pk, graze_t, ps_t, w_ground, pvy = false, 0, 0, 0, true, 0
+  vx, vy, vz = 0, 0, 0
+end
+
+-- ---------- layouts ----------
+local EL_NAMES = {
+  "Скорость (цифры)", "L / R", "eb / ps", "Высота прыжка", "Статистика прыжка",
+  "Полоска / волна", "График скорости", "Инфо: bhop/sync/air", "Доп. элемент (отключён)",
+  "Индикатор поворота", "Прирост скорости",
+}
+local NEL = #EL_NAMES
+local MY = {
+  { 0, 100, 100 }, { 0, 100, 100 }, { 0, 150, 100 }, { 0, 76, 100 }, { 0, 202, 100 },
+  { 0, 124, 100 }, { -205, 126, 100 }, { 0, 244, 100 }, { 170, 100, 100 },
+  { 0, 54, 100 }, { 90, 100, 100 },
+}
+local function derive(dx, dy, k, s)
+  local out = {}
+  for i = 1, NEL do
+    local v = MY[i]
+    out[i] = { x = v[1] * k + dx, y = v[2] * k + dy, s = v[3] * s, on = true }
+  end
+  return out
+end
+local function deep(l)
+  local out = {}
+  for i = 1, NEL do out[i] = { x = l[i].x, y = l[i].y, s = l[i].s, on = l[i].on } end
+  return out
+end
+local LAYOUT_NAMES = {
+  "Моя: под прицелом", "Вверху экрана", "Компакт", "Справа от прицела", "Слева от прицела",
+  "Мой слот 1", "Мой слот 2", "Мой слот 3",
+}
+local PRESETS = {
+  derive(0, 0, 1, 1), derive(0, -400, 1, 1), derive(0, 0, 0.75, 0.8),
+  derive(210, -90, 0.9, 0.9), derive(-210, -90, 0.9, 0.9),
+}
+local slots = { derive(0, 0, 1, 1), derive(0, 0, 1, 1), derive(0, 0, 1, 1) }
+local pos = deep(PRESETS[1])
+local snap = deep(pos)
+local editor = false
+
+local ACCENTS = { { 70, 160, 255 }, { 90, 230, 255 }, { 170, 110, 255 }, { 70, 255, 110 } }
+
+local function rnd(x) return math.floor((x or 0) + 0.5) end
+local function lerp(a, b, t) return math.floor(a + (b - a) * t) end
+local function clamp(v, a, b) return math.max(a, math.min(b, v)) end
+local function approach(cur, target, dt, up, down)
+  if target > cur then return math.min(target, cur + dt / up) end
+  return math.max(target, cur - dt / down)
+end
+local function lerp_angle(cur, target, t)
+  local diff = (target - cur + 180) % 360 - 180
+  return cur + diff * t
+end
+local function mixc(t, br, bg, bb)
+  local a = ACCENTS[C.accent or 1]
+  return lerp(br, a[1], t), lerp(bg, a[2], t), lerp(bb, a[3], t)
+end
+
+local function load_layout(n)
+  if n <= 5 then pos = deep(PRESETS[n]) else pos = deep(slots[n - 5]) end
+  S.layout_loaded = n
+end
+
+local function save_ps_spot(x, y, z)
+  for _, sp in ipairs(ps_saved) do
+    local d = math.sqrt((sp.x - x) ^ 2 + (sp.y - y) ^ 2 + (sp.z - z) ^ 2)
+    if d < 1.2 then return end
+  end
+  table.insert(ps_saved, { x = x, y = y, z = z })
+  if #ps_saved > 15 then table.remove(ps_saved, 1) end
+end
+
+-- ---------- defaults for ALL settings (menu pages are built lazily) ----------
+local DEF = {
+  mv_on = true, layout = 1, show_spd = true, lr_on = true, ebps_on = true, jstat_on = true, jump_h_on = false,
+  land_mode = 2, src = 1, mult = 50, accent = 1, col_mode = 1, fade_t = 0.5, smooth = 35, vel_mode = 2,
+  gscale = 100, alpha = 100, shadow = true, cnt_on = true, bar_style = 2, bar_w = 140, bar_auto = true,
+  wave_amp = 10, wave_rate = 12, bar_thick = 5, land_r = 0.8, land_traj = true, land_pillar = true,
+  land_dist = true, cam_h = 1.5, grav = 16.5, gth = 0.08, eb_sens = 5, eb_gap = 0.45, eb_mode = 1, ps_minspd = 45,
+  ps_time = 60, ps_vy = 0.25, ps_flat_on = true, ps_flat = 280, dbg_graph = false, ps_lock = true,
+  ps_lock_st = 85, ps_spots = true, ps_range = 22, notify = false,
+  ps_sens = 5, psm_style = 2, psm_size = 9, psm_text = true, psm_glow = false, psb_style = 3, psb_h = 3, psb_w = 4,
+  psm_col = 1, psm_cr = 255, psm_cg = 120, psm_cb = 40, psm_anim = 2, psm_speed = 4,
+  psm2_r = 255, psm2_g = 255, psm2_b = 255, graph_on = true, bhop_on = true,
+  sync_on = true, air_on = true, trail_on = false, glow_on = false, gauge_on = false, delta_on = true,
+  -- eb / ps effect (every part has its own style)
+  panel_st = 1, aks_on = false, aks_air = true, aks_max = 5, aks_src = -1,
+  hit_on = true, hit_marker = true, hit_dmg = true, hit_size = 100, hit_t = 0.35,
+  fx_on = true, fx_preset = 1, fx_edge_st = 2, fx_edge_str = 55, fx_edge_w = 90, fx_edge_t = 0.8,
+  fx_ctr_st = 2, fx_part_st = 2, fx_count = 22, fx_txt_st = 1, fx_pw = 100, fx_size = 100,
+  fx_col = 1, fx_cr = 255, fx_cg = 120, fx_cb = 40, fx_on_ps = false,
+  -- floor effect (3D, at the spot of the edgebug)
+  fx_floor_st = 3, fx_floor_n = 20, fx_floor_size = 100, fx_floor_t = 1.2, fx_floor_bounce = true,
+  -- keystrokes + longjump / minijump (функции выключены по умолчанию)
+  ks_on = true, ks_anchor = 1, ks_px = 7, ks_py = 50, ks_x = 0, ks_y = 0, ks_scale = 100, ks_alpha = 100, ks_ctrl = true,
+  ks_flip_ad = false, ks_flip_ws = false, ks_gap = 4, ks_round = 7, ks_line = 1.5, ks_txt = 100, ks_style = 1,
+  ks_show_ctrl = true, ks_show_space = true, ks_col = 1, ks_cr = 255, ks_cg = 120, ks_cb = 40,
+  ks_bgr = 15, ks_bgg = 18, ks_bgb = 28, ks_bga = 105, ks_tr = 235, ks_tg = 235, ks_tb = 240,
+  lj_fn = false, lj_boost = 1.5, lj_max = 6, lj_pulses = 4, lj_stand_on = false, jf_lead = 1,
+  mj_fn = false, mj_h = 0.45, lj_toast = true, lj_scale = 100,
+}
+for k, v in pairs(DEF) do C[k] = v end
+
+-- ---------- Keystrokes + LongJump / MiniJump (функции) ----------
+-- Keystrokes: в Lua API нет чтения нажатых клавиш, поэтому они определяются по движению:
+--   W/S/A/D на земле - направление скорости относительно взгляда; в воздухе A/D - по повороту мыши (стрейф);
+--   Space - вспышка при отрыве от земли вверх; Ctrl - по высоте камеры над ногами (присед).
+-- LongJump: за прыжок делается несколько толчков вперёд (общая добавка = скорость отрыва * (усиление - 1) * время прыжка).
+-- MiniJump: на потолке высоты игрок удерживается, пока не кончился бы подъём (до 0.35 с), потом падает сам.
+local KS = { w = 0, a = 0, s = 0, d = 0, jmp = 0, crh = 0, jump_t = -9, stand = 0, crouched = false }
+local JF = { on = false, t0 = 0, ty = 0, dx = 0, dz = 0, v0 = 0, extra = 0, total = 0, pulse = 0, pin_until = -9,
+  clamped = false, mod_until = -9, last = nil }
+local KS_ANCH = { "Слева по центру", "Справа по центру", "Снизу по центру", "Снизу слева", "Снизу справа", "Сверху слева",
+  "Своё место (X / Y в %)" }
+local KS_COLS = { "Как акцент HUD", "Белый", "Зелёный", "Красный", "Фиолетовый", "Жёлтый", "Свой цвет (RGB)" }
+local KS_STYLES = { "Заливка", "Только рамка" }
+
+local function ks_update(dt, now, lp, yaw, vx_, vz_, on_ground)
+  local rad = math.rad(yaw or 0)
+  local sn, cs = math.sin(rad), math.cos(rad)
+  local vf = vx_ * sn + vz_ * cs          -- скорость вдоль взгляда
+  local vr = vx_ * cs - vz_ * sn          -- скорость вправо от взгляда
+  local sp = math.sqrt(vf * vf + vr * vr)
+  local wk, ak, sk, dk = 0, 0, 0, 0
+  if sp > 0.7 then
+    local nf, nr = vf / sp, vr / sp
+    if nf > 0.38 then wk = 1 elseif nf < -0.38 then sk = 1 end
+    if nr > 0.38 then dk = 1 elseif nr < -0.38 then ak = 1 end
+  end
+  if not on_ground then                   -- в воздухе скорость - это инерция, A/D берём по повороту мыши
+    ak, dk = 0, 0
+    if s_dir == -1 then ak = 1 elseif s_dir == 1 then dk = 1 end
+  end
+  if C.ks_flip_ad then ak, dk = dk, ak end
+  if C.ks_flip_ws then wk, sk = sk, wk end
+  KS.w = approach(KS.w, wk, dt, 0.05, 0.12)
+  KS.a = approach(KS.a, ak, dt, 0.05, 0.12)
+  KS.s = approach(KS.s, sk, dt, 0.05, 0.12)
+  KS.d = approach(KS.d, dk, dt, 0.05, 0.12)
+  KS.jmp = approach(KS.jmp, ((now - KS.jump_t) < 0.22) and 1 or 0, dt, 0.04, 0.10)
+
+  if C.ks_ctrl and lp and lp.cam_y and lp.y then
+    local eye = lp.cam_y - lp.y
+    if eye > 0.3 and eye < 3 then
+      if eye > KS.stand then KS.stand = eye end
+      KS.crouched = eye < KS.stand - 0.18
+    end
+  else
+    KS.crouched = false
+  end
+  KS.crh = approach(KS.crh, KS.crouched and 1 or 0, dt, 0.06, 0.12)
+end
+
+-- начало прыжка (отрыв от земли вверх)
+local function jf_start(now, lp, yaw, vx_, vz_, vy_)
+  JF.on = false
+  if not (C.lj_fn or C.mj_fn) or not lp or not lp.y then return end
+  local v0 = math.sqrt(vx_ * vx_ + vz_ * vz_)
+  local dx, dz
+  if v0 > 1 then
+    dx, dz = vx_ / v0, vz_ / v0
+  else                                     -- прыжок с места
+    local rad = math.rad(yaw or 0)
+    dx, dz = math.sin(rad), math.cos(rad)
+    v0 = C.lj_stand_on and 3 or 0
+  end
+  -- ожидаемая длительность прыжка: 2 * v_вверх / g; из неё считается общая добавка дальности
+  local air = clamp(2 * math.max(vy_ or 0, 1) / (C.grav or 16.5), 0.2, 1.5)
+  local total = math.min(C.lj_max or 6, v0 * ((C.lj_boost or 1.5) - 1) * air)
+  JF.on, JF.t0, JF.ty, JF.dx, JF.dz, JF.v0 = true, now, lp.y, dx, dz, v0
+  JF.total, JF.extra, JF.clamped, JF.pulse, JF.pin_until = total, 0, false, 0, -9
+end
+
+local function jf_end(now)
+  if JF.extra > 0.05 or JF.clamped then
+    JF.last = { lj = C.lj_fn and JF.extra > 0.05, mj = JF.clamped, extra = JF.extra, t = now }
+  end
+  JF.on = false
+end
+
+-- Телепорт срабатывает ПОСЛЕ физики кадра, поэтому цель = текущая позиция + то, что игрок успеет пройти
+-- за задержку (lead). Телепортов мало и они редкие: постоянная перезапись позиции "замораживает" прыжок.
+local function jf_update(dt, now, lp, on_ground, dup, vx_, vz_, vy_)
+  if not JF.on or dup then return end
+  local age = now - JF.t0
+  if age > 2.0 or (on_ground and age > 0.12 and now >= JF.pin_until) then jf_end(now) return end
+  local lx, ly, lz = lp.x, lp.y, lp.z
+  if not (lx and ly and lz) then return end
+  local lead = (C.jf_lead or 1) * math.min(dt, 0.05)
+  local nx, ny, nz = lx + vx_ * lead, ly + vy_ * lead, lz + vz_ * lead
+  local changed = false
+
+  -- LongJump: N равных толчков вперёд по ходу прыжка (начиная с 0.06 c, шаг 0.12 c)
+  local n = C.lj_pulses or 4
+  if C.lj_fn and JF.v0 > 0 and JF.pulse < n and age >= 0.06 + JF.pulse * 0.12 then
+    local sp = math.sqrt(vx_ * vx_ + vz_ * vz_)
+    local dx, dz = JF.dx, JF.dz
+    if sp > 1 then dx, dz = vx_ / sp, vz_ / sp end
+    local add = math.min(JF.total / n, (C.lj_max or 6) - JF.extra)
+    JF.pulse = JF.pulse + 1
+    if add > 0 then
+      nx, nz = nx + dx * add, nz + dz * add
+      JF.extra = JF.extra + add
+      changed = true
+    end
+  end
+
+  -- MiniJump: достигли потолка - удерживаем на нём ровно столько, сколько ещё длился бы подъём
+  -- (v_вверх / g, не больше 0.35 c), потом отпускаем: дальше игрок падает сам. Один раз за прыжок.
+  if C.mj_fn then
+    local cap = JF.ty + (C.mj_h or 0.45)
+    if now < JF.pin_until then
+      ny = cap; changed = true; JF.clamped = true
+    elseif JF.pin_until < 0 and ly > cap and vy_ > -0.2 then
+      JF.pin_until = now + clamp(vy_ / (C.grav or 16.5), 0.05, 0.35)
+      ny = cap; changed = true; JF.clamped = true
+    end
+  end
+
+  if changed then
+    game.teleport(nx, ny, nz)
+    JF.mod_until = now + 0.15
+  end
+end
+
+-- ---------- eb / ps effect ----------
+-- Effect = list of events (one per eb / ps). Each event has its own clock, so quick repeated
+-- edgebugs overlap correctly. What is drawn is chosen by 4 independent style selectors
+-- (edges / center / particles / text) + presets, see FX_PRESETS.
+pcall(math.randomseed, math.floor(cheat.time() * 1000))
+local fx = { ev = {}, parts = {}, wparts = {}, sw = 1920, sh = 1080, t = cheat.time() }
+
+local FX_EDGE = { "Выкл", "Мягкое свечение", "Рамка (сжимается)", "Уголки", "Кино-полосы" }
+local FX_CTR = { "Выкл", "Кольцо", "Двойное кольцо", "Ударная волна (3 кольца)", "Лучи от центра", "Ромб" }
+local FX_PART = { "Выкл", "Искры", "Угольки", "Искры + угольки", "Дождь" }
+local FX_TXT = { "Выкл", "Надпись EDGEBUG / PIXELSURF", "Короткая: EB #n / PS #n" }
+local FX_COL = { "Как подсветка HUD", "Белый + акцент", "Радуга", "Огонь", "Свой цвет (RGB)" }
+local FX_FLOOR = { "Выкл", "Искры от пола", "Кольцо на полу", "Искры + кольцо", "Искры + кольцо + столб света" }
+local FX_PRESET_NAMES = { "Классика", "Минимал", "Шторм", "Кино", "Лучи", "Мой вид 1", "Мой вид 2" }
+-- edge, edge_str, edge_w, edge_t, ctr, part, count, txt, col, floor, floor_n
+local FX_PRESETS = {
+  { 2, 55, 90, 0.8, 2, 2, 22, 1, 1, 3, 20 },
+  { 1, 50, 100, 0.9, 2, 1, 30, 3, 2, 3, 20 },
+  { 3, 85, 80, 1.3, 4, 5, 55, 1, 3, 5, 40 },
+  { 5, 70, 110, 1.4, 3, 1, 20, 2, 2, 1, 20 },
+  { 4, 80, 90, 1.0, 5, 2, 50, 1, 4, 2, 45 },
+}
+local FX_KEYS = { "fx_edge_st", "fx_edge_str", "fx_edge_w", "fx_edge_t", "fx_ctr_st", "fx_part_st",
+  "fx_count", "fx_txt_st", "fx_col", "fx_floor_st", "fx_floor_n" }
+-- два своих слота: сохраняют текущие настройки вида (до выхода из скрипта)
+local FX_USER = {}
+for i = 1, 2 do FX_USER[i] = {}; for j, v in ipairs(FX_PRESETS[1]) do FX_USER[i][j] = v end end
+
+local function fx_save_user(n)
+  local p = FX_USER[n]
+  local parts = {}
+  for i, k in ipairs(FX_KEYS) do p[i] = C[k]; parts[#parts + 1] = k .. "=" .. tostring(C[k]) end
+  print("FX VIEW " .. n .. " SAVED | " .. table.concat(parts, " | "))
+  cheat.notify("Вид эффекта сохранён в «Мой вид " .. n .. "»")
+end
+
+local function fx_apply_preset(n)
+  local p = (n <= 5) and FX_PRESETS[n] or FX_USER[n - 5]
+  if not p then return end
+  for i, k in ipairs(FX_KEYS) do C[k] = p[i]; ST[k] = p[i] end
+  S.built = nil                           -- rebuild the page so controls show the new values
+end
+
+local function hsv(h)
+  h = (h % 1) * 6
+  local i = math.floor(h)
+  local f = h - i
+  local q = 1 - f
+  local r, g, b
+  if i == 0 then r, g, b = 1, f, 0
+  elseif i == 1 then r, g, b = q, 1, 0
+  elseif i == 2 then r, g, b = 0, 1, f
+  elseif i == 3 then r, g, b = 0, q, 1
+  elseif i == 4 then r, g, b = f, 0, 1
+  else r, g, b = 1, 0, q end
+  return math.floor(80 + r * 175), math.floor(80 + g * 175), math.floor(80 + b * 175)
+end
+
+-- h = 0..1 (разброс цвета между частицами); kind "ps" берёт соседний акцент, чтобы отличаться от eb
+local function fx_color(h, kind)
+  local m = C.fx_col or 1
+  local ai = C.accent or 1
+  if kind == "ps" then ai = (ai % #ACCENTS) + 1 end
+  local a = ACCENTS[ai]
+  if m == 2 then
+    return math.floor(a[1] + (255 - a[1]) * h), math.floor(a[2] + (255 - a[2]) * h), math.floor(a[3] + (255 - a[3]) * h)
+  elseif m == 3 then
+    return hsv(h + fx.t * 0.25)
+  elseif m == 4 then
+    return 255, math.floor(80 + h * 150), math.floor(20 + h * 50)
+  elseif m == 5 then
+    return C.fx_cr or 255, C.fx_cg or 120, C.fx_cb or 40
+  end
+  return a[1], a[2], a[3]
+end
+
+-- ---------- PS spot marker (3D): beam + marker, own shape / color / pulse ----------
+fx.PSM_STYLE = { "Выкл", "Ромб", "Круг", "Крест", "Квадрат" }
+fx.PSB_STYLE = { "Выкл", "Линия", "Полоса", "Градиент вверх" }
+fx.PSM_ANIM = { "Нет", "Пульс размера", "Пульс цвета", "Размер + цвет" }
+fx.PSM_COL = { "Как раньше (светлый)", "Акцент HUD", "Белый", "Голубой", "Зелёный", "Красный", "Радуга", "Свой цвет (RGB)" }
+
+function fx.ps_base(now)
+  local m = C.psm_col or 1
+  if m == 1 then return mixc(1, 245, 245, 245)
+  elseif m == 2 then local a = ACCENTS[C.accent or 1]; return a[1], a[2], a[3]
+  elseif m == 3 then return 255, 255, 255
+  elseif m == 4 then return 90, 210, 255
+  elseif m == 5 then return 90, 255, 120
+  elseif m == 6 then return 255, 70, 70
+  elseif m == 7 then return hsv(now * 0.25) end
+  return C.psm_cr or 255, C.psm_cg or 120, C.psm_cb or 40
+end
+
+function fx.ps_draw(px, py, pz, now)
+  if not (C.ps_spots and px) then return end
+  local list = {}
+  for _, sp in ipairs(ps_saved) do
+    local d = math.sqrt((sp.x - px) ^ 2 + (sp.y - py) ^ 2 + (sp.z - pz) ^ 2)
+    if d < C.ps_range then list[#list + 1] = { sp = sp, d = d } end
+  end
+  if #list == 0 then return end
+  table.sort(list, function(a, b) return a.d < b.d end)
+  local anim = C.psm_anim or 2
+  local pulse = 0.5 + 0.5 * math.sin(now * (C.psm_speed or 4))      -- 0..1
+  local r, g, b = fx.ps_base(now)
+  if anim == 3 or anim == 4 then
+    r = lerp(r, C.psm2_r or 255, pulse)
+    g = lerp(g, C.psm2_g or 255, pulse)
+    b = lerp(b, C.psm2_b or 255, pulse)
+  end
+  local size = (C.psm_size or 9) * ((anim == 2 or anim == 4) and (1 + 0.22 * (2 * pulse - 1)) or 1)
+  local ga = (C.alpha or 100) / 100
+  local bst, mst = C.psb_style or 3, C.psm_style or 2
+  for i = 1, math.min(#list, 6) do                                  -- nearest 6 (draw list is limited)
+    local sp, d = list[i].sp, list[i].d
+    local alpha = math.floor(math.max(0.25, 1.0 - (d / C.ps_range)) * 235 * ga)
+    local sx, sy, on = draw.world_to_screen(sp.x, sp.y + 0.1, sp.z)
+    -- beam (polosa) above the spot
+    if bst > 1 then
+      local ex, ey, eon = draw.world_to_screen(sp.x, sp.y + 0.1 + (C.psb_h or 3), sp.z)
+      if sx and ex and (on or eon) then
+        local w = (C.psb_w or 4) * clamp(10 / math.max(d, 1), 0.4, 2.5)
+        if bst == 2 then
+          draw.line(sx, sy, ex, ey, r, g, b, alpha, w)
+        elseif bst == 3 then
+          draw.rect(math.min(sx, ex) - w / 2, math.min(sy, ey), w, math.abs(sy - ey), r, g, b, math.floor(alpha * 0.4), true, 0)
+          draw.line(sx, sy, ex, ey, r, g, b, alpha, math.max(1, w * 0.25))
+        else
+          local N = 6
+          for k = 0, N - 1 do
+            local t0, t1 = k / N, (k + 1) / N
+            draw.line(sx + (ex - sx) * t0, sy + (ey - sy) * t0, sx + (ex - sx) * t1, sy + (ey - sy) * t1,
+              r, g, b, math.floor(alpha * (1 - t0) ^ 1.5), w * (1 - 0.5 * t0))
+          end
+        end
+      end
+    end
+    -- marker at the spot
+    if mst > 1 and on and sx then
+      if C.psm_glow then draw.circle(sx, sy, size * 2.2, r, g, b, math.floor(alpha * 0.25), true) end
+      if mst == 2 then
+        draw.line(sx, sy - size, sx + size, sy, r, g, b, alpha, 1.8)
+        draw.line(sx + size, sy, sx, sy + size, r, g, b, alpha, 1.8)
+        draw.line(sx, sy + size, sx - size, sy, r, g, b, alpha, 1.8)
+        draw.line(sx - size, sy, sx, sy - size, r, g, b, alpha, 1.8)
+      elseif mst == 3 then
+        draw.circle(sx, sy, size, r, g, b, alpha, false, 1.8)
+      elseif mst == 4 then
+        draw.line(sx - size, sy, sx + size, sy, r, g, b, alpha, 1.8)
+        draw.line(sx, sy - size, sx, sy + size, r, g, b, alpha, 1.8)
+      else
+        draw.rect(sx - size, sy - size, size * 2, size * 2, r, g, b, alpha, false, 0, 1.8)
+      end
+      draw.circle(sx, sy, 2.5, 255, 255, 255, alpha, true)
+      if C.psm_text then
+        local ty = sy - size - 12
+        if C.shadow then draw.text(sx + 1.5, ty + 1.5, "PS", 0, 0, 0, math.floor(alpha * 0.85), 0.85, true) end
+        draw.text(sx, ty, "PS", r, g, b, alpha, 0.85, true)
+      end
+    end
+  end
+end
+
+local function fx_add(p)
+  local P = fx.parts
+  P[#P + 1] = p
+  if #P > 120 then table.remove(P, 1) end
+end
+
+-- kind: "eb" / "ps"; pw: relative strength (ps uses a lighter version)
+local function fx_trigger(kind, pw, wx, wy, wz)
+  if not C.fx_on then return end
+  kind, pw = kind or "eb", pw or 1
+  local E = fx.ev
+  E[#E + 1] = { k = kind, t = 0, dur = math.max(0.2, C.fx_edge_t or 1.1), pw = pw, n = (kind == "ps") and ps_count or eb_count,
+    wx = wx, wy = wy, wz = wz, wdur = math.max(0.3, C.fx_floor_t or 1.2) }
+  if #E > 4 then table.remove(E, 1) end
+
+  local w, h = fx.sw, fx.sh
+  local cx, cy = w / 2, h / 2
+
+  -- частицы на полу (в мире): разлетаются от точки eb, подпрыгивают и катятся
+  local fs = C.fx_floor_st or 1
+  if wx and (fs == 2 or fs >= 4) then
+    local wsz = (C.fx_floor_size or 100) / 100
+    local nw = math.floor((C.fx_floor_n or 30) * pw)
+    local life = math.max(0.3, C.fx_floor_t or 1.2)
+    for _ = 1, nw do
+      local a = math.random() * 6.2831853
+      local sp = (1.2 + math.random() * 4.2) * wsz
+      local W = fx.wparts
+      W[#W + 1] = { x = wx, y = wy + 0.03, z = wz, px = wx, py = wy + 0.03, pz = wz, fy = wy,
+        vx = math.cos(a) * sp, vz = math.sin(a) * sp, vy = (2.5 + math.random() * 5.5) * wsz,
+        t = 0, life = life * (0.55 + math.random() * 0.6), h = math.random(), kind = kind }
+      if #W > 90 then table.remove(W, 1) end
+    end
+  end
+
+  local ps_ = C.fx_part_st or 1
+  if ps_ <= 1 then return end
+  local n = math.floor((C.fx_count or 45) * pw)
+  local rn = math.random
+  local sz = (C.fx_size or 100) / 100
+  if ps_ == 2 or ps_ == 4 then          -- искры: разлетаются от прицела, замедляются и падают
+    local cnt = (ps_ == 2) and n or math.floor(n * 0.6)
+    for _ = 1, cnt do
+      local a = rn() * 6.2831853
+      local sp = (120 + rn() * 340) * sz
+      fx_add({ k = 1, kind = kind, x = cx + math.cos(a) * 18, y = cy + math.sin(a) * 18,
+        vx = math.cos(a) * sp, vy = math.sin(a) * sp, t = 0, life = 0.45 + rn() * 0.6,
+        sz = 1.4 + rn() * 1.8, h = rn() })
+    end
+  end
+  if ps_ == 3 or ps_ == 4 then          -- угольки: плывут с краёв экрана внутрь
+    local cnt = (ps_ == 3) and n or math.floor(n * 0.5)
+    for _ = 1, cnt do
+      local side = rn(4)
+      local sp = 30 + rn() * 110
+      local x, y, vx, vy
+      if side == 1 then x, y, vx, vy = rn() * w, 0, 0, sp
+      elseif side == 2 then x, y, vx, vy = rn() * w, h, 0, -sp
+      elseif side == 3 then x, y, vx, vy = 0, rn() * h, sp, 0
+      else x, y, vx, vy = w, rn() * h, -sp, 0 end
+      fx_add({ k = 2, kind = kind, x = x, y = y, vx = vx, vy = vy, t = 0, life = 1.0 + rn() * 1.0,
+        sz = 1.8 + rn() * 2.6, h = rn(), ph = rn() * 6.28 })
+    end
+  end
+  if ps_ == 5 then                       -- дождь: быстрые полоски сверху вниз
+    for _ = 1, n do
+      fx_add({ k = 3, kind = kind, x = rn() * w, y = -rn() * h * 0.4, vx = (rn() - 0.5) * 40,
+        vy = (700 + rn() * 900) * sz, t = 0, life = 0.55 + rn() * 0.5, sz = 1.2 + rn() * 1.4, h = rn() })
+    end
+  end
+end
+
+local function fx_update()
+  local now = cheat.time()
+  local dt = clamp(now - fx.t, 0, 0.1)
+  fx.t = now
+  local E = fx.ev
+  for i = #E, 1, -1 do
+    E[i].t = E[i].t + dt
+    if E[i].t >= E[i].dur then table.remove(E, i) end
+  end
+  local W = fx.wparts
+  local g = C.grav or 16.5
+  for i = #W, 1, -1 do
+    local p = W[i]
+    p.t = p.t + dt
+    if p.t >= p.life then
+      table.remove(W, i)
+    else
+      p.px, p.py, p.pz = p.x, p.y, p.z
+      p.vy = p.vy - g * dt
+      p.x, p.y, p.z = p.x + p.vx * dt, p.y + p.vy * dt, p.z + p.vz * dt
+      if p.y <= p.fy + 0.02 then
+        p.y = p.fy + 0.02
+        if C.fx_floor_bounce and p.vy < -0.8 then p.vy = -p.vy * 0.42 else p.vy = 0 end
+        p.vx, p.vz = p.vx * 0.82, p.vz * 0.82            -- трение об пол
+      end
+    end
+  end
+  local P = fx.parts
+  for i = #P, 1, -1 do
+    local p = P[i]
+    p.t = p.t + dt
+    if p.t >= p.life then
+      table.remove(P, i)
+    else
+      if p.k == 1 then
+        local d = math.max(0, 1 - 2.4 * dt)
+        p.vx, p.vy = p.vx * d, p.vy * d + 300 * dt
+      elseif p.k == 2 then
+        p.vx = p.vx + math.sin(now * 3 + p.ph) * 40 * dt
+        p.vy = p.vy + math.cos(now * 2.4 + p.ph) * 40 * dt
+      end
+      p.x, p.y = p.x + p.vx * dt, p.y + p.vy * dt
+    end
+  end
+end
+
+-- мягкое свечение по краям: несколько вложенных рамок (6 слоёв x 4 стороны)
+local function edge_glow(w, h, r, g, b, amt, thick, strength)
+  if amt <= 0.01 then return end
+  local target = clamp(amt * strength, 0, 0.9)
+  local N, M = 11, 10                               -- M вложенных слоёв, глубина слоя k = thick * (1 - sqrt(k / N))
+  local a_each = math.floor((1 - (1 - target) ^ (1 / M)) * 255 + 0.5)
+  if a_each < 1 then return end
+  for k = 1, M do
+    local th = thick * (1 - math.sqrt(k / N))
+    draw.rect(0, 0, w, th, r, g, b, a_each, true)
+    draw.rect(0, h - th, w, th, r, g, b, a_each, true)
+    draw.rect(0, th, th, h - 2 * th, r, g, b, a_each, true)
+    draw.rect(w - th, th, th, h - 2 * th, r, g, b, a_each, true)
+  end
+end
+
+local function fx_ring(cx, cy, rad, r, g, b, a, th)
+  if a < 1 then return end
+  draw.circle(cx, cy, rad, r, g, b, math.floor(a), false, th)
+end
+
+-- одно событие: края + центр + надпись (частицы рисуются отдельно, в самом конце кадра)
+local function fx_draw_event(ev, w, h)
+  local f = ev.t / ev.dur
+  local inv = 1 - f
+  local pw = ev.pw * (C.fx_pw or 100) / 100
+  local sz = (C.fx_size or 100) / 100
+  local str = clamp(((C.fx_edge_str or 75) / 100) * pw, 0, 1.2)
+  local cx, cy = w / 2, h / 2
+  local r, g, b = fx_color(0.5, ev.k)
+  local ease_out = 1 - inv * inv
+  local ee = inv * inv * (3 - 2 * inv)
+
+  -- 1. края экрана
+  local es = C.fx_edge_st or 1
+  local thick = (C.fx_edge_w or 120) * sz
+  if es == 2 then
+    edge_glow(w, h, r, g, b, ee, thick, str)
+    draw.rect(0.5, 0.5, w - 1, h - 1, r, g, b, math.floor(110 * clamp(ee * str, 0, 1)), false, 0, 2)
+  elseif es == 3 then                                  -- рамка сжимается к центру
+    for i = 0, 2 do
+      local ins = (ease_out * thick * 0.6 + i * 12 * sz)
+      local a = math.floor(255 * inv * clamp(str, 0, 1) * (1 - i * 0.28))
+      if a > 0 then draw.rect(ins, ins, w - 2 * ins, h - 2 * ins, r, g, b, a, false, 6, 3 - i * 0.6) end
+    end
+  elseif es == 4 then                                  -- уголки, расходятся наружу
+    local len = (50 + 150 * ease_out) * sz
+    local ins = (30 + 40 * ease_out) * sz
+    local a = math.floor(255 * inv * clamp(str, 0, 1))
+    if a > 0 then
+      for sx_ = 0, 1 do
+        for sy_ = 0, 1 do
+          local x0 = sx_ == 0 and ins or (w - ins)
+          local y0 = sy_ == 0 and ins or (h - ins)
+          local dx = sx_ == 0 and 1 or -1
+          local dy = sy_ == 0 and 1 or -1
+          draw.line(x0, y0, x0 + dx * len, y0, r, g, b, a, 3.5)
+          draw.line(x0, y0, x0, y0 + dy * len, r, g, b, a, 3.5)
+        end
+      end
+    end
+  elseif es == 5 then                                  -- кино-полосы сверху и снизу
+    local bh = thick * 0.55 * ee * sz
+    if bh > 1 then
+      local a = math.floor(215 * clamp(str, 0, 1))
+      draw.rect(0, 0, w, bh, 0, 0, 0, a, true)
+      draw.rect(0, h - bh, w, bh, 0, 0, 0, a, true)
+      draw.rect(0, bh - 2, w, 2, r, g, b, math.floor(255 * ee), true)
+      draw.rect(0, h - bh, w, 2, r, g, b, math.floor(255 * ee), true)
+    end
+  end
+
+  -- 2. центр
+  local cs = C.fx_ctr_st or 1
+  if cs == 2 or cs == 3 then
+    local rad = (36 + ease_out * 270) * sz
+    local a = 150 * inv * pw
+    fx_ring(cx, cy, rad, r, g, b, a, 1.8)
+    fx_ring(cx, cy, rad * 0.78, 255, 255, 255, a * 0.35, 1)
+    if cs == 3 then
+      local f2 = clamp(f * 1.25, 0, 1)
+      fx_ring(cx, cy, (30 + (1 - (1 - f2) ^ 2) * 220) * sz, r, g, b, 200 * (1 - f2) * pw, 2)
+    end
+  elseif cs == 4 then                                  -- ударная волна: 3 кольца со сдвигом
+    for k = 0, 2 do
+      local fk = clamp((f - k * 0.1) / (1 - k * 0.1), 0, 1)
+      if fk > 0 and fk < 1 then
+        local e = 1 - (1 - fk) ^ 2.5
+        fx_ring(cx, cy, (30 + e * 560) * sz, r, g, b, 210 * (1 - fk) * pw, 3.2 - k * 0.8)
+      end
+    end
+  elseif cs == 5 then                                  -- лучи от центра
+    local r1 = (30 + ease_out * 230) * sz
+    local r2 = r1 + (14 + 80 * inv) * sz
+    local a = math.floor(230 * inv * pw)
+    if a > 0 then
+      for i = 0, 15 do
+        local ang = i * (6.2831853 / 16) + 0.15
+        local cs_, sn = math.cos(ang), math.sin(ang)
+        draw.line(cx + cs_ * r1, cy + sn * r1, cx + cs_ * r2, cy + sn * r2, r, g, b, a, 2)
+      end
+    end
+  elseif cs == 6 then                                  -- ромб расширяется
+    local rad = (20 + ease_out * 170) * sz
+    local a = math.floor(235 * inv * pw)
+    if a > 0 then
+      for q = 0, 1 do
+        local rr = rad * (1 - q * 0.45)
+        local aa = math.floor(a * (1 - q * 0.4))
+        draw.line(cx, cy - rr, cx + rr, cy, r, g, b, aa, 2.4)
+        draw.line(cx + rr, cy, cx, cy + rr, r, g, b, aa, 2.4)
+        draw.line(cx, cy + rr, cx - rr, cy, r, g, b, aa, 2.4)
+        draw.line(cx - rr, cy, cx, cy - rr, r, g, b, aa, 2.4)
+      end
+    end
+  end
+
+  -- 3. надпись
+  local ts = C.fx_txt_st or 1
+  if ts > 1 then
+    local ta
+    if f < 0.12 then ta = f / 0.12 else ta = 1 - (f - 0.12) / 0.88 end
+    ta = clamp(ta, 0, 1) * clamp(pw, 0, 1)
+    local a = math.floor(255 * ta)
+    if a > 0 then
+      local txt
+      if ts == 2 then txt = (ev.k == "ps") and "PIXELSURF" or "EDGEBUG"
+      else txt = ((ev.k == "ps") and "PS #" or "EB #") .. tostring(ev.n) end
+      local ty = cy - 150 * sz - f * 30
+      local sc = clamp((ts == 2 and 2.2 or 3.0) * sz, 0.5, 6)
+      draw.text(cx + 2, ty + 2, txt, 0, 0, 0, math.floor(a * 0.8), sc, true)
+      draw.text(cx, ty, txt, r, g, b, a, sc, true)
+    end
+  end
+end
+
+-- кольцо на полу в мире (20 отрезков)
+local function fx_floor_ring(wx, wy, wz, rad, r, g, b, a, th)
+  if a < 2 then return end
+  local N = 20
+  local lx, ly, lon
+  for i = 0, N do
+    local an = (i / N) * 6.2831853
+    local sx, sy, on = draw.world_to_screen(wx + math.cos(an) * rad, wy + 0.03, wz + math.sin(an) * rad)
+    if i > 0 and on and lon and sx and lx then draw.line(lx, ly, sx, sy, r, g, b, math.floor(a), th) end
+    lx, ly, lon = sx, sy, on
+  end
+end
+
+-- эффекты на полу: кольца + столб света по событиям, искры - отдельные мировые частицы
+local function fx_world_draw()
+  local fs = C.fx_floor_st or 1
+  if fs <= 1 then return end
+  local wsz = (C.fx_floor_size or 100) / 100
+  if fs >= 3 then
+    for _, ev in ipairs(fx.ev) do
+      if ev.wx then
+        local f = ev.t / ev.wdur
+        if f < 1 then
+          local inv = 1 - f
+          local r, g, b = fx_color(0.5, ev.k)
+          local pwv = ev.pw * (C.fx_pw or 100) / 100
+          local e = 1 - inv * inv
+          fx_floor_ring(ev.wx, ev.wy, ev.wz, (0.35 + e * 3.4) * wsz, r, g, b, 235 * inv * pwv, 2.6)
+          fx_floor_ring(ev.wx, ev.wy, ev.wz, (0.2 + e * 1.8) * wsz, 255, 255, 255, 170 * inv * pwv, 1.4)
+          if fs >= 5 then
+            local x1, y1, on1 = draw.world_to_screen(ev.wx, ev.wy + 0.03, ev.wz)
+            local x2, y2, on2 = draw.world_to_screen(ev.wx, ev.wy + (0.5 + 2.4 * e) * wsz, ev.wz)
+            if on1 and on2 and x1 and x2 then
+              draw.line(x1, y1, x2, y2, r, g, b, math.floor(150 * inv * pwv), 4)
+              draw.line(x1, y1, x2, y2, 255, 255, 255, math.floor(210 * inv * pwv), 1.6)
+            end
+          end
+        end
+      end
+    end
+  end
+  for i = #fx.wparts, 1, -1 do                          -- новые первыми
+    local p = fx.wparts[i]
+    local f = 1 - p.t / p.life
+    local r, g, b = fx_color(p.h, p.kind)
+    local sx, sy, on = draw.world_to_screen(p.x, p.y, p.z)
+    if on and sx then
+      local a = math.floor(255 * f)
+      local qx, qy, qon = draw.world_to_screen(p.px, p.py, p.pz)
+      if qon and qx then draw.line(qx, qy, sx, sy, r, g, b, math.floor(a * 0.7), 2) end
+      draw.circle(sx, sy, 1.6 + 1.6 * f, 255, 255, 255, a, true)
+    end
+  end
+end
+
+-- phase "bg": события (края, центр, надпись; рисуются первыми, под HUD)
+-- phase "parts": частицы (рисуются последними, с низким приоритетом бюджета)
+local function fx_draw(w, h, phase)
+  fx.sw, fx.sh = w, h
+  if phase == "parts" then
+    local keep = DB.cap
+    if #fx.ev > 0 or #fx.wparts > 0 then
+      DB.cap = math.min(keep, 400, DB.used + 170)       -- мир (пол): свой лимит команд
+      fx_world_draw()
+      DB.cap = keep
+    end
+    if #fx.parts == 0 then return end
+    DB.cap = math.min(DB.cap, 330, DB.used + 90)
+    for i = #fx.parts, 1, -1 do            -- newest first, so a short budget cuts the oldest
+      local p = fx.parts[i]
+      local f = 1 - p.t / p.life
+      local r, g, b = fx_color(p.h, p.kind)
+      if p.k == 1 then
+        local a = math.floor(255 * f)
+        draw.line(p.x - p.vx * 0.045, p.y - p.vy * 0.045, p.x, p.y, r, g, b, math.floor(a * 0.7), p.sz)
+        draw.circle(p.x, p.y, p.sz * (0.45 + f * 0.4), math.floor((r + 255) / 2), math.floor((g + 255) / 2), math.floor((b + 255) / 2), a, true)
+      elseif p.k == 2 then
+        local a = math.floor(210 * math.min(1, p.t * 5) * f)
+        draw.circle(p.x, p.y, p.sz * (0.5 + f * 0.5), r, g, b, a, true)
+      else
+        local a = math.floor(220 * f)
+        draw.line(p.x - p.vx * 0.03, p.y - p.vy * 0.045, p.x, p.y, r, g, b, a, p.sz)
+      end
+    end
+    DB.cap = keep
+    return
+  end
+  for _, ev in ipairs(fx.ev) do fx_draw_event(ev, w, h) end
+end
+
+-- ---------- Airstuck ----------
+-- Удерживает игрока на месте: каждый кадр телепортирует его в точку, где функция сработала.
+-- Игровых клавиш в Lua API нет, поэтому включается галочкой (её можно забиндить в меню чита)
+-- или любой настройкой чита с биндом (ID выбирается ползунком, скрипт только читает её значение).
+local AS = { on = false, got = false, latch = false, ax = 0, ay = 0, az = 0, t0 = 0, names = nil }
+
+function AS.trigger()
+  local id = C.aks_src or -1
+  if id < 0 then return false end
+  local ok, v = pcall(cheat.get, id)
+  return ok and v ~= nil and v ~= 0
+end
+
+-- true, пока игрок удерживается (тогда физика HUD в этот тик пропускается)
+function AS.update(now, lp)
+  local want = C.aks_on or AS.trigger()
+  if not want then
+    AS.got, AS.latch, AS.on = false, false, false
+    return false
+  end
+  if AS.latch or lp.x == nil then AS.on = false return false end
+  if not AS.got then
+    if C.aks_air and ground then AS.on = false return false end
+    AS.ax, AS.ay, AS.az, AS.t0, AS.got = lp.x, lp.y, lp.z, now, true
+  end
+  local lim = C.aks_max or 5
+  if lim > 0 and (now - AS.t0) > lim then
+    AS.latch, AS.got, AS.on = true, false, false         -- авто-отпуск, заново только после выключения
+    cheat.notify("Airstuck: авто-отпуск")
+    return false
+  end
+  game.teleport(AS.ax, AS.ay, AS.az)
+  AS.on = true
+  return true
+end
+
+function AS.menu()
+  ui.label("ash", "=== AIRSTUCK ===")
+  C.aks_on = cb("aks_on", "Airstuck: включить", false)
+  C.aks_air = cb("aks_air", "Только в воздухе (точка фиксируется в прыжке)", true)
+  C.aks_max = sl("aks_max", "Авто-отпуск через (сек, 0 = без лимита)", 0, 30, 5)
+  ui.label("asi1", "Клавиши в Lua API недоступны. Бинд двумя способами:")
+  ui.label("asi2", "1) забиндь галочку выше средствами меню чита, если оно так умеет;")
+  ui.label("asi3", "2) выбери ниже любую настройку чита, у которой есть бинд: Airstuck работает, пока она включена.")
+  C.aks_src = sl("aks_src", "ID настройки-триггера (-1 = не использовать)", -1, 600, -1)
+  if not AS.names then
+    local ok, t = pcall(cheat.list_settings)
+    AS.names = (ok and type(t) == "table") and t or {}
+  end
+  local id = C.aks_src
+  if id >= 0 then
+    local ok, v = pcall(cheat.get, id)
+    ui.label("asname", "Триггер: [" .. id .. "] " .. tostring(AS.names[id + 1] or "нет такой настройки") ..
+      " = " .. ((ok and v ~= nil) and tostring(v) or "?"))
+  else
+    ui.label("asname", "Триггер не выбран")
+  end
+  if ui.button("aks_dump", "Вывести все настройки чита в журнал Lua") then
+    for i, name in ipairs(AS.names) do print(string.format("[%d] %s", i - 1, tostring(name))) end
+    cheat.notify("Список настроек выведен в журнал Lua")
+  end
+end
+
+function AS.draw(w, h)
+  if not AS.on then return end
+  local ac = ACCENTS[C.accent or 1]
+  T(w / 2, h * 0.13, "AIRSTUCK", ac[1], ac[2], ac[3], 255, 1.3, true)
+  draw.line(w / 2 - 34, h * 0.13 + 14, w / 2 + 34, h * 0.13 + 14, ac[1], ac[2], ac[3], 160, 1.5)
+end
+
+-- ---------- Hit-эффект ----------
+-- Попадание = у врага упало здоровье, пока мы только что стреляли (убыль патронов), и он рядом с прицелом.
+local HIT = { hp = {}, ev = {}, shot_t = -9, ammo = nil }
+
+function HIT.add(now, dmg, kill, sx, sy)
+  local E = HIT.ev
+  E[#E + 1] = { t = now, d = dmg, kill = kill, sx = sx, sy = sy }
+  if #E > 6 then table.remove(E, 1) end
+end
+
+function HIT.update(now, lp)
+  if not C.hit_on then HIT.hp = {} return end
+  local am = lp.ammo
+  if am ~= nil then
+    if HIT.ammo ~= nil and am < HIT.ammo then HIT.shot_t = now end
+    HIT.ammo = am
+  end
+  local ok, list = pcall(game.players)
+  if not ok or type(list) ~= "table" then return end
+  local w, h = fx.sw, fx.sh
+  local seen, best, bd = {}, nil, 1e9
+  for _, p in ipairs(list) do
+    if p.enemy and not p.local_player and p.uid ~= nil then
+      seen[p.uid] = true
+      local old, hp = HIT.hp[p.uid], p.hp or 0
+      if old and hp < old and (now - HIT.shot_t) < 0.4 then
+        local d = (p.screen_x and p.screen_y) and math.sqrt((p.screen_x - w / 2) ^ 2 + (p.screen_y - h / 2) ^ 2) or 1e8
+        if p.on_screen ~= false and d < bd and d < 0.3 * w then
+          best, bd = { p = p, dmg = old - hp, kill = hp <= 0 }, d
+        end
+      end
+      HIT.hp[p.uid] = hp
+    end
+  end
+  for uid in pairs(HIT.hp) do if not seen[uid] then HIT.hp[uid] = nil end end
+  if best then HIT.add(now, best.dmg, best.kill, best.p.screen_x, best.p.screen_y) end
+end
+
+function HIT.draw(w, h, now)
+  if not C.hit_on then return end
+  local E = HIT.ev
+  local dur = C.hit_t or 0.35
+  local sc = (C.hit_size or 100) / 100
+  local cx, cy = w / 2, h / 2
+  for i = #E, 1, -1 do
+    local e = E[i]
+    local age = now - e.t
+    if age > 1.0 then
+      table.remove(E, i)
+    else
+      local r, g, b = 255, 255, 255
+      if e.kill then r, g, b = 255, 80, 80 end
+      if C.hit_marker and age < dur then
+        local f = age / dur
+        local a = math.floor(255 * (1 - f) ^ 1.4)
+        local gap, len = (5 + f * 7) * sc, (9 + (1 - f) * 3) * sc
+        for _, q in ipairs({ { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 } }) do
+          local x1, y1 = cx + q[1] * gap, cy + q[2] * gap
+          local x2, y2 = cx + q[1] * (gap + len), cy + q[2] * (gap + len)
+          draw.line(x1 + 1, y1 + 1, x2 + 1, y2 + 1, 0, 0, 0, math.floor(a * 0.5), 2.6 * sc)
+          draw.line(x1, y1, x2, y2, r, g, b, a, 2 * sc)
+        end
+      end
+      if C.hit_dmg then
+        local f = age / 1.0
+        local a = math.floor(255 * (1 - f) ^ 1.6)
+        local x = e.sx or cx
+        local y = (e.sy or cy) - 24 * sc - f * 42 * sc
+        T(x, y, "-" .. rnd(e.d), r, g, b, a, (e.kill and 1.3 or 1.05) * sc, true)
+      end
+    end
+  end
+end
+
+function HIT.menu()
+  ui.label("hith", "=== HIT-ЭФФЕКТ ===")
+  C.hit_on = cb("hit_on", "Эффект попадания", true)
+  C.hit_marker = cb("hit_marker", "Хитмаркер у прицела", true)
+  C.hit_dmg = cb("hit_dmg", "Цифры урона над врагом", true)
+  C.hit_size = sl("hit_size", "Размер (%)", 50, 250, 100)
+  C.hit_t = sl("hit_t", "Длительность хитмаркера (сек)", 0.15, 0.8, 0.35)
+  ui.label("hiti", "Попадание определяется по падению здоровья врага рядом с прицелом сразу после выстрела.")
+  if ui.button("hit_test", "Показать пример") then HIT.add(cheat.time(), 27, false, fx.sw / 2 + 40, fx.sh / 2 - 30) end
+end
+
+-- ---------- welcome надпись при запуске скрипта ----------
+local welcome = { t0 = nil }
+local function draw_welcome()
+  local now = cheat.time()
+  if not welcome.t0 then welcome.t0 = now end
+  local t = now - welcome.t0
+  local T_IN, T_HOLD, T_OUT = 0.9, 2.6, 0.9
+  if t > T_IN + T_HOLD + T_OUT then return end
+  local k_in = clamp(t / T_IN, 0, 1)
+  k_in = 1 - (1 - k_in) ^ 3
+  local k_out = clamp((t - T_IN - T_HOLD) / T_OUT, 0, 1)
+  local f = k_in * (1 - k_out)
+  local w, h = draw.screen_size()
+  local ac = ACCENTS[C.accent or 1]
+  local cx, cy = w / 2, h * 0.22 - (1 - k_in) * 24
+  local a = math.floor(255 * f)
+  local txt = "welcome to demiaware"
+  draw.text(cx, cy, txt, ac[1], ac[2], ac[3], math.floor(a * 0.25), 3.5, true)
+  draw.text(cx + 2, cy + 2, txt, 0, 0, 0, math.floor(a * 0.8), 3, true)
+  draw.text(cx, cy, txt, 245, 245, 255, a, 3, true)
+  local L = 230 * k_in
+  draw.line(cx - L, cy + 28, cx + L, cy + 28, ac[1], ac[2], ac[3], a, 2)
+end
+
+-- ---------- main menu (paged: one page at a time keeps under 64 controls) ----------
+local PAGES = { "HUD: главное", "HUD: цвет и вид", "HUD: приземление, eb / ps", "Эффекты eb: края и частицы",
+  "Доп. визуалы", "Рекордер", "Скорость (рекордер): основное", "Скорость: шрифт и стиль", "Скорость: цвета",
+  "Скорость: плашка и полоска", "Скорость: доп. строки", "Скорость: поведение",
+  "LongJump / MiniJump", "Keystrokes: место и вид", "Keystrokes: цвета", "Airstuck", "Hit-эффект",
+  "PS-споты: полоска и маркер" }
+local function page_combo() return co("page", "Раздел меню", PAGES, 1) end
+
+local function menu_main()
+  ui.label("h1", "=== ГЛАВНОЕ ===")
+  C.mv_on = cb("mv_on", "Movement HUD", true)
+  C.layout = co("layout", "Раскладка (вкладка)", LAYOUT_NAMES, 1)
+  C.edit_btn = ui.button("edit_btn", ">>> ИЗМЕНИТЬ РАСПОЛОЖЕНИЕ <<<")
+  C.show_spd = cb("show_spd", "Цифры скорости", true)
+  C.lr_on = cb("lr_on", "Переключатель L / R", true)
+  C.ebps_on = cb("ebps_on", "Надписи eb / ps", true)
+  C.jstat_on = cb("jstat_on", "Статистика прыжка", true)
+  C.jump_h_on = cb("jump_h_on", "Высота прыжка", false)
+  C.land_mode = co("land_mode", "Точка приземления на полу (3D)", { "Выкл", "Круг", "Квадрат" }, 2)
+  C.src = co("pos_src", "Источник позиции (цифры стоят = смени)", { "Авто", "Игрок", "Камера" }, 1)
+  C.mult = sl("spd_k", "Калибровка 250 (с ножом)", 10, 200, 50)
+
+end
+
+local function menu_look()
+  ui.label("h2", "=== ЦВЕТ И ВИД ===")
+  C.accent = co("accent", "Цвет подсветки", { "Синий", "Голубой", "Фиолетовый", "Зелёный" }, 1)
+  C.col_mode = co("col_mode", "Цифры скорости",
+    { "Подсветка при росте, потом в белый", "Всегда белые", "Градиент по скорости" }, 1)
+  C.fade_t = sl("fade_t", "Затухание в белый (сек)", 0.1, 2, 0.5)
+  C.smooth = sl("smooth", "Плавность цифр (больше = резче)", 5, 100, 35)
+  C.vel_mode = co("vel_mode", "Формат скорости", { "Только цифры (250)", "Со скобками (485 (250))" }, 2)
+  C.gscale = sl("gscale", "Общий размер HUD (%)", 50, 200, 100)
+  C.alpha = sl("alpha", "Прозрачность HUD (%)", 20, 100, 100)
+  C.shadow = cb("shadow", "Тень у текста", true)
+  C.cnt_on = cb("cnt_on", "Счётчик eb / ps", true)
+  C.panel_st = co("panel_st", "Стиль статистики", { "Карточки", "Строка (как раньше)" }, 1)
+  C.bar_style = co("bar_style", "Индикатор скорости", { "Выкл", "Полоска", "Волна", "Сегменты", "Полоска + волна" }, 2)
+  C.bar_w = sl("bar_w", "Ширина индикатора", 60, 400, 140)
+  C.bar_auto = cb("bar_auto", "Авто-масштаб индикатора (если скорость большая)", true)
+  C.wave_amp = sl("wave_amp", "Высота волны", 2, 24, 10)
+  C.wave_rate = sl("wave_rate", "Скорость анимации волны", 1, 30, 12)
+  C.bar_thick = sl("bar_thick", "Толщина индикатора", 2, 14, 5)
+
+end
+
+local function menu_land()
+  ui.label("h3", "=== ТОЧКА ПРИЗЕМЛЕНИЯ ===")
+  C.land_r = sl("land_r", "Размер на полу", 0.2, 3, 0.8)
+  C.land_traj = cb("land_traj", "Траектория полёта (3D дуга)", true)
+  C.land_pillar = cb("land_pillar", "Столб над точкой", true)
+  C.land_dist = cb("land_dist", "Дистанция до точки", true)
+  C.cam_h = sl("cam_h", "Высота камеры над землёй", 0, 3, 1.5)
+  C.grav = sl("grav", "Гравитация (подгони точку)", 5, 60, 16.5)
+  C.gth = sl("gth", "Порог «на земле» (меньше = чувствительнее)", 0.01, 1.5, 0.08)
+  
+  ui.label("h4", "=== eb / ps ===")
+  C.eb_sens = sl("eb_sens", "Чувствительность eb (1-10, 5 = обычная)", 1, 10, 5)
+  C.ps_sens = sl("ps_sens", "Чувствительность ps (1-10, 5 = обычная)", 1, 10, 5)
+  C.eb_mode = co("eb_mode", "eb: режим", { "Точный (с подтверждением)", "Быстрый (сразу после удара)" }, 1)
+  C.eb_gap = sl("eb_gap", "eb: пауза между срабатываниями (сек)", 0.2, 1.5, 0.45)
+  C.ps_minspd = sl("ps_minspd", "Мин. скорость для ps", 10, 150, 45)
+  C.ps_time = sl("ps_time", "ps: сколько держаться, чтобы засчитать (мс)", 20, 250, 60)
+  C.ps_vy = sl("ps_vy", "ps: макс. вертикальная скорость (vy)", 0.05, 0.8, 0.25)
+  C.ps_flat_on = cb("ps_flat_on", "ps на ровной поверхности (по скорости без трения)", true)
+  C.ps_flat = sl("ps_flat", "ps на ровной: мин. скорость", 200, 500, 280)
+  C.dbg_graph = cb("dbg_graph", "Отладка eb / ps: график vy на экране + журнал", false)
+  C.ps_lock = cb("ps_lock", "Фиксация камеры при ps", true)
+  C.ps_lock_st = sl("ps_lock_st", "Сила фиксации (%)", 20, 100, 85)
+  C.ps_spots = cb("ps_spots", "Подсветка пиксель-спотов (3D)", true)
+  C.ps_range = sl("ps_range", "Дальность подсветки спотов", 5, 60, 22)
+  C.ps_clear = ui.button("ps_clear", "Очистить PS-споты")
+  C.cnt_reset = ui.button("cnt_reset", "Сбросить счётчики и рекорды")
+  C.notify = cb("notify", "Уведомление при eb / ps", false)
+
+end
+
+local function menu_fx()
+  ui.label("fxh", "=== ЭФФЕКТ eb / ps ===")
+  C.fx_on = cb("fx_on", "Включить эффект", true)
+  C.fx_preset = co("fx_preset", "Готовый вид", FX_PRESET_NAMES, 1)
+  C.fx_apply = ui.button("fx_apply", "Применить готовый вид (перезапишет настройки ниже)")
+  C.fx_save1 = ui.button("fx_save1", "Сохранить текущие настройки в «Мой вид 1»")
+  C.fx_save2 = ui.button("fx_save2", "Сохранить текущие настройки в «Мой вид 2»")
+  C.fx_edge_st = co("fx_edge_st", "Края экрана", FX_EDGE, 2)
+  C.fx_edge_str = sl("fx_edge_str", "Края: сила (%)", 10, 100, 55)
+  C.fx_edge_w = sl("fx_edge_w", "Края: ширина (px)", 30, 300, 90)
+  C.fx_ctr_st = co("fx_ctr_st", "Центр экрана", FX_CTR, 2)
+  C.fx_part_st = co("fx_part_st", "Частицы", FX_PART, 2)
+  C.fx_count = sl("fx_count", "Частицы: количество", 10, 60, 22)
+  C.fx_txt_st = co("fx_txt_st", "Надпись", FX_TXT, 1)
+  C.fx_floor_st = co("fx_floor_st", "На полу (3D, в мире)", FX_FLOOR, 3)
+  C.fx_floor_n = sl("fx_floor_n", "Пол: количество частиц", 10, 70, 20)
+  C.fx_floor_size = sl("fx_floor_size", "Пол: размер (%)", 50, 300, 100)
+  C.fx_floor_t = sl("fx_floor_t", "Пол: время жизни (сек)", 0.3, 3, 1.2)
+  C.fx_floor_bounce = cb("fx_floor_bounce", "Пол: отскок частиц", true)
+  C.fx_edge_t = sl("fx_edge_t", "Длительность (сек)", 0.2, 3, 0.8)
+  C.fx_pw = sl("fx_pw", "Общая яркость (%)", 10, 150, 100)
+  C.fx_size = sl("fx_size", "Общий размер (%)", 50, 200, 100)
+  C.fx_col = co("fx_col", "Цвет эффекта", FX_COL, 1)
+  C.fx_cr = sl("fx_cr", "Свой цвет: R", 0, 255, 255)
+  C.fx_cg = sl("fx_cg", "Свой цвет: G", 0, 255, 120)
+  C.fx_cb = sl("fx_cb", "Свой цвет: B", 0, 255, 40)
+  C.fx_on_ps = cb("fx_on_ps", "Лёгкий эффект и для pixelsurf", false)
+  C.fx_test = ui.button("fx_test", ">>> ПРОВЕРИТЬ eb <<<")
+  C.fx_test_ps = ui.button("fx_test_ps", ">>> ПРОВЕРИТЬ ps <<<")
+end
+
+function fx.menu_psm()
+  ui.label("psmh", "=== PS-СПОТЫ: ПОЛОСКА И МАРКЕР ===")
+  C.ps_spots = cb("ps_spots", "Показывать пиксель-споты (3D)", true)
+  C.ps_range = sl("ps_range", "Дальность показа спотов", 5, 60, 22)
+  C.ps_sens = sl("ps_sens", "Чувствительность ps (1-10, 5 = обычная)", 1, 10, 5)
+  C.eb_sens = sl("eb_sens", "Чувствительность eb (1-10, 5 = обычная)", 1, 10, 5)
+  ui.label("psmh1", "--- Полоска над спотом ---")
+  C.psb_style = co("psb_style", "Полоска: вид", fx.PSB_STYLE, 3)
+  C.psb_h = sl("psb_h", "Полоска: высота", 0.5, 12, 3)
+  C.psb_w = sl("psb_w", "Полоска: толщина", 1, 20, 4)
+  ui.label("psmh2", "--- Маркер на споте ---")
+  C.psm_style = co("psm_style", "Маркер: форма", fx.PSM_STYLE, 2)
+  C.psm_size = sl("psm_size", "Маркер: размер", 4, 30, 9)
+  C.psm_text = cb("psm_text", "Надпись PS над маркером", true)
+  C.psm_glow = cb("psm_glow", "Свечение вокруг маркера", false)
+  ui.label("psmh3", "--- Цвет и пульсация ---")
+  C.psm_col = co("psm_col", "Цвет", fx.PSM_COL, 1)
+  C.psm_cr = sl("psm_cr", "Свой цвет: R", 0, 255, 255)
+  C.psm_cg = sl("psm_cg", "Свой цвет: G", 0, 255, 120)
+  C.psm_cb = sl("psm_cb", "Свой цвет: B", 0, 255, 40)
+  C.psm_anim = co("psm_anim", "Анимация", fx.PSM_ANIM, 2)
+  C.psm_speed = sl("psm_speed", "Скорость пульсации", 1, 20, 4)
+  C.psm2_r = sl("psm2_r", "Цвет пульса (второй): R", 0, 255, 255)
+  C.psm2_g = sl("psm2_g", "Цвет пульса (второй): G", 0, 255, 255)
+  C.psm2_b = sl("psm2_b", "Цвет пульса (второй): B", 0, 255, 255)
+  ui.label("psmhi", "Пульс цвета плавно меняет цвет между основным и вторым. Споты запоминаются при каждом засчитанном ps.")
+end
+
+local function menu_extra()
+  ui.label("h5", "=== ВИЗУАЛЫ И ФУНКЦИИ ===")
+  C.graph_on = cb("graph_on", "График скорости", true)
+  C.bhop_on = cb("bhop_on", "Счётчик bhop-серии", true)
+  C.sync_on = cb("sync_on", "Синхронизация стрейфа (sync %)", true)
+  C.air_on = cb("air_on", "Таймер в воздухе", true)
+  C.trail_on = cb("trail_on", "След движения (3D)", false)
+  C.glow_on = cb("glow_on", "Свечение по краям при высокой скорости", false)
+  C.gauge_on = cb("gauge_on", "Индикатор поворота (стрейф)", false)
+  C.delta_on = cb("delta_on", "Всплывающий прирост скорости (+3)", true)
+end
+
+local function menu_jumps()
+  ui.label("ljh", "=== LONGJUMP (функция) ===")
+  C.lj_fn = cb("lj_fn", "LongJump: включить", false)
+  C.lj_boost = sl("lj_boost", "Усиление дальности (x)", 1.1, 3, 1.5)
+  C.lj_max = sl("lj_max", "Макс. добавка за прыжок (м)", 1, 15, 6)
+  C.lj_pulses = sl("lj_pulses", "Сколько толчков за прыжок", 1, 8, 4)
+  C.lj_stand_on = cb("lj_stand_on", "Толкать и при прыжке с места (по взгляду)", false)
+  ui.label("mjh", "=== MINIJUMP (функция) ===")
+  C.mj_fn = cb("mj_fn", "MiniJump: включить", false)
+  C.mj_h = sl("mj_h", "Макс. высота прыжка (м)", 0.1, 1.2, 0.45)
+  ui.label("jfh", "=== ОБЩЕЕ ===")
+  C.jf_lead = sl("jf_lead", "Упреждение на задержку телепорта (кадры)", 0, 4, 1)
+  C.lj_toast = cb("lj_toast", "Надпись после прыжка", true)
+  C.lj_scale = sl("lj_scale", "Размер надписи (%)", 50, 200, 100)
+  ui.label("jfinfo", "Если игрока рвёт назад - увеличь упреждение, если он улетает вперёд - уменьши.")
+end
+
+local function menu_ks_pos()
+  ui.label("ksh", "=== KEYSTROKES: МЕСТО И ВИД ===")
+  C.ks_on = cb("ks_on", "Показывать Keystrokes", true)
+  C.ks_anchor = co("ks_anchor", "Привязка", KS_ANCH, 1)
+  C.ks_px = sl("ks_px", "Своё место: X (% экрана)", 0, 100, 7)
+  C.ks_py = sl("ks_py", "Своё место: Y (% экрана)", 0, 100, 50)
+  C.ks_x = sl("ks_x", "Доп. сдвиг по X (px)", -960, 960, 0)
+  C.ks_y = sl("ks_y", "Доп. сдвиг по Y (px)", -540, 540, 0)
+  C.ks_scale = sl("ks_scale", "Размер клавиш (%)", 40, 250, 100)
+  C.ks_gap = sl("ks_gap", "Расстояние между клавишами (px)", 0, 20, 4)
+  C.ks_round = sl("ks_round", "Скругление углов", 0, 20, 7)
+  C.ks_line = sl("ks_line", "Толщина рамки", 0.5, 4, 1.5)
+  C.ks_txt = sl("ks_txt", "Размер букв (%)", 50, 200, 100)
+  C.ks_alpha = sl("ks_alpha", "Общая прозрачность (%)", 10, 100, 100)
+  C.ks_style = co("ks_style", "Стиль нажатия", KS_STYLES, 1)
+  C.ks_show_ctrl = cb("ks_show_ctrl", "Показывать Ctrl", true)
+  C.ks_show_space = cb("ks_show_space", "Показывать Space", true)
+  C.ks_ctrl = cb("ks_ctrl", "Ctrl определять по высоте камеры (присед)", true)
+  C.ks_flip_ad = cb("ks_flip_ad", "Поменять A и D местами", false)
+  C.ks_flip_ws = cb("ks_flip_ws", "Поменять W и S местами", false)
+end
+
+local function menu_ks_col()
+  ui.label("ksch", "=== KEYSTROKES: ЦВЕТА ===")
+  C.ks_col = co("ks_col", "Цвет нажатой клавиши", KS_COLS, 1)
+  C.ks_cr = sl("ks_cr", "Свой цвет нажатия: R", 0, 255, 255)
+  C.ks_cg = sl("ks_cg", "Свой цвет нажатия: G", 0, 255, 120)
+  C.ks_cb = sl("ks_cb", "Свой цвет нажатия: B", 0, 255, 40)
+  C.ks_bgr = sl("ks_bgr", "Фон клавиши: R", 0, 255, 15)
+  C.ks_bgg = sl("ks_bgg", "Фон клавиши: G", 0, 255, 18)
+  C.ks_bgb = sl("ks_bgb", "Фон клавиши: B", 0, 255, 28)
+  C.ks_bga = sl("ks_bga", "Фон клавиши: прозрачность", 0, 255, 105)
+  C.ks_tr = sl("ks_tr", "Буквы: R", 0, 255, 235)
+  C.ks_tg = sl("ks_tg", "Буквы: G", 0, 255, 235)
+  C.ks_tb = sl("ks_tb", "Буквы: B", 0, 255, 240)
+end
+
+local function read_ui()
+  local pg = page_combo()
+  if S.built ~= pg then
+    ui.clear()
+    S.built = pg
+    REC.reset_sig()
+    pg = page_combo()
+  end
+  if pg == 1 then menu_main()
+  elseif pg == 2 then menu_look()
+  elseif pg == 3 then menu_land()
+  elseif pg == 4 then menu_fx()
+  elseif pg == 5 then menu_extra()
+  elseif pg == 13 then menu_jumps()
+  elseif pg == 14 then menu_ks_pos()
+  elseif pg == 15 then menu_ks_col()
+  elseif pg == 16 then AS.menu()
+  elseif pg == 17 then HIT.menu()
+  elseif pg == 18 then fx.menu_psm()
+  else REC.menu(pg - 5, page_combo) end
+end
+
+-- ---------- editor mode (menu shows only editor controls) ----------
+local function editor_ui()
+  ui.label("e_title", "=== РЕДАКТОР РАСПОЛОЖЕНИЯ ===")
+  C.ed_el = co("ed_el", "Что двигать", EL_NAMES, 1)
+  C.ed_step = sl("ed_step", "Шаг (пиксели)", 1, 60, 10)
+  local b_u = ui.button("ed_u", "^ ВВЕРХ")
+  local b_d = ui.button("ed_d", "v ВНИЗ")
+  local b_l = ui.button("ed_l", "< ВЛЕВО")
+  local b_r = ui.button("ed_r", "ВПРАВО >")
+  local b_sp = ui.button("ed_sp", "+ Размер больше")
+  local b_sm = ui.button("ed_sm", "- Размер меньше")
+  local b_vis = ui.button("ed_vis", "Показать / скрыть элемент")
+  local b_rs = ui.button("ed_rs", "Сбросить этот элемент")
+  C.ed_grid = cb("ed_grid", "Сетка", true)
+  local b_save = ui.button("ed_save", "СОХРАНИТЬ")
+  local b_s1 = ui.button("ed_s1", "Сохранить в слот 1")
+  local b_s2 = ui.button("ed_s2", "Сохранить в слот 2")
+  local b_s3 = ui.button("ed_s3", "Сохранить в слот 3")
+  local b_cancel = ui.button("ed_cancel", "Отменить изменения")
+  local b_done = ui.button("ed_done", "ГОТОВО (выйти в меню)")
+
+  local el = C.ed_el
+  local p = pos[el]
+  local st = rnd(C.ed_step)
+  if b_u then p.y = p.y - st end
+  if b_d then p.y = p.y + st end
+  if b_l then p.x = p.x - st end
+  if b_r then p.x = p.x + st end
+  if b_sp then p.s = p.s + 5 end
+  if b_sm then p.s = p.s - 5 end
+  if b_vis then p.on = not p.on end
+  if b_rs then
+    local v = MY[el]
+    p.x, p.y, p.s, p.on = v[1], v[2], v[3], true
+  end
+  p.s = clamp(p.s, 30, 300)
+  p.x = clamp(p.x, -1500, 1500)
+  p.y = clamp(p.y, -900, 900)
+
+  local function save_line(tag)
+    local parts = {}
+    for i = 1, NEL do
+      parts[#parts + 1] = i .. "=" .. rnd(pos[i].x) .. "," .. rnd(pos[i].y) .. "," .. rnd(pos[i].s) .. "," .. (pos[i].on and 1 or 0)
+    end
+    print(tag .. " | " .. table.concat(parts, " | "))
+  end
+  if b_save then
+    snap = deep(pos)
+    if C.layout and C.layout > 5 then slots[C.layout - 5] = deep(pos) end
+    save_line("POSITIONS SAVED")
+    cheat.notify("Расположение сохранено")
+  end
+  if b_s1 then slots[1] = deep(pos); snap = deep(pos); save_line("SLOT 1"); cheat.notify("Слот 1 сохранён") end
+  if b_s2 then slots[2] = deep(pos); snap = deep(pos); save_line("SLOT 2"); cheat.notify("Слот 2 сохранён") end
+  if b_s3 then slots[3] = deep(pos); snap = deep(pos); save_line("SLOT 3"); cheat.notify("Слот 3 сохранён") end
+  if b_cancel then pos = deep(snap) end
+
+  ui.label("e_info", EL_NAMES[el] .. ": X=" .. rnd(p.x) .. " Y=" .. rnd(p.y) ..
+    " размер=" .. rnd(p.s) .. "% " .. (p.on and "(виден)" or "(СКРЫТ)"))
+
+  if b_done then
+    editor = false
+    ui.clear()
+    S.built = nil
+  end
+end
+
+-- ---------- position source (works in first person too) ----------
+local function sample_pos(lp, now)
+  local lx, ly, lz = lp.x, lp.y, lp.z
+  local cx, cy, cz = camera.get_pos()
+  if cx == nil then cx, cy, cz = lp.cam_x, lp.cam_y, lp.cam_z end
+  if lx ~= nil and S.llx ~= nil then
+    if math.abs(lx - S.llx) + math.abs((lz or 0) - (S.llz or 0)) > 0.0005 then S.lp_alive = now end
+  end
+  S.llx, S.llz = lx, lz
+  local use = C.src
+  if use == 1 then
+    if lx ~= nil and (now - S.lp_alive) < 0.6 then use = 2 else use = 3 end
+  end
+  if use == 3 and cx == nil then use = 2 end
+  if use == 2 and lx == nil then use = 3 end
+  if use == 3 then return cx, cy, cz, 3 end
+  return lx, ly, lz, 2
+end
+
+local function get_yaw(lp)
+  local ok, yaw = pcall(camera.get_angles)
+  if ok and yaw ~= nil then return yaw end
+  return lp.yaw or 0
+end
+
+-- ---------- tick ----------
+local function tick()
+  -- кнопки читаются один раз за тик, старые значения не должны залипать
+  C.edit_btn, C.ps_clear, C.cnt_reset, C.fx_test, C.fx_test_ps, C.fx_apply = false, false, false, false, false, false
+  C.fx_save1, C.fx_save2 = false, false
+  if editor then
+    editor_ui()
+  else
+    read_ui()
+    if C.edit_btn then
+      editor = true
+      snap = deep(pos)
+      ui.clear()
+      editor_ui()
+    end
+  end
+
+  fx_update()
+  local okr, er = pcall(REC.tick)
+  if not okr then S.rec_err = tostring(er) end
+
+  if C.layout and C.layout ~= S.layout_loaded and not editor then load_layout(C.layout) end
+
+  if C.ps_clear then ps_saved = {}; cheat.notify("PS-споты очищены") end
+  if C.cnt_reset then eb_count, ps_count, best_dist, best_streak = 0, 0, 0, 0 end
+  if C.fx_apply then fx_apply_preset(C.fx_preset) end
+  local tfeet = (cur_src == 3) and C.cam_h or 0
+  if C.fx_test then
+    if px then fx_trigger("eb", 1, px, py - tfeet, pz) else fx_trigger("eb", 1) end
+  end
+  if C.fx_test_ps then
+    if px then fx_trigger("ps", 1, px, py - tfeet, pz) else fx_trigger("ps", 1) end
+  end
+  if C.fx_save1 then fx_save_user(1) end
+  if C.fx_save2 then fx_save_user(2) end
+
+  -- во время повтора рекордера игрока двигает скрипт: HUD-физику и фиксацию камеры отключаем
+  if REC.playing() then
+    px, pyaw, is_ps, lock_yaw, lock_pitch = nil, nil, false, nil, nil
+    raw_spd, vis_spd, peak_spd = 0, 0, 0
+    return
+  end
+
+  if not game.in_match() then
+    KS.stand = 0
+    JF.on = false
+    EV.reset()
+    px, pyaw, is_ps, lock_yaw, lock_pitch = nil, nil, false, nil, nil
+    raw_spd, vis_spd, peak_spd = 0, 0, 0
+    if not editor then ui.label("dbg", "Не в матче") end
+    return
+  end
+  local lp = game.local_player()
+  if not lp or not lp.in_match then px = nil; EV.reset() return end
+  if AS.update(cheat.time(), lp) then
+    px, pyaw, is_ps, lock_yaw, lock_pitch = nil, nil, false, nil, nil
+    EV.reset()
+    JF.on = false
+    raw_spd, vis_spd, peak_spd = 0, 0, 0
+    return
+  end
+  if C.mv_on == nil then return end
+
+  local now = cheat.time()
+  local dt = math.max(now - pt, 0.001)
+  if dt > 0.1 then dt = 0.016 end
+
+  local x, y, z, src = sample_pos(lp, now)
+  local hp = lp.hp or 100
+  local yaw = get_yaw(lp)
+  if x == nil then return end
+  cur_yaw = yaw
+
+  if src ~= S.last_src then S.last_src = src; px = nil; EV.reset() end
+  cur_src = src
+
+  if not C.mv_on then
+    px, py, pz, php, pyaw, pt = x, y, z, hp, yaw, now
+    return
+  end
+
+  local sens = C.eb_sens
+  local lock_str = C.ps_lock_st / 100
+
+  -- the game can hand over the same position twice (60 fps loop vs 64 tick): such a frame has no new
+  -- information, so it is skipped (dt keeps growing) instead of producing a fake vy = 0 spike
+  local dup = false
+  if px and x == px and y == py and z == pz then
+    if (now - EV.moved_t) < 0.09 then dup = true end
+  else
+    EV.moved_t = now
+  end
+
+  if px and not dup then
+    local dx, dz = x - px, z - pz
+    local dist = math.sqrt(dx * dx + dz * dz)
+    if dist > 20 then px, py, pz, pyaw, pt = x, y, z, yaw, now; EV.reset() return end
+
+    vx = vx + ((dx / dt) - vx) * 0.5
+    vy = (y - py) / dt
+    vz = vz + ((dz / dt) - vz) * 0.5
+    vy_now = vy
+
+    raw_spd = (lp.speed and lp.speed > 25) and lp.speed or ((dist / dt) * C.mult)
+    if raw_spd < 1 then raw_spd = 0 end
+    local old_vis = vis_spd
+    vis_spd = vis_spd + (raw_spd - vis_spd) * (C.smooth / 100)
+    if vis_spd > old_vis + 0.4 then rising_until = now + 0.18 end
+    if vis_spd > max_seen then max_seen = vis_spd end
+
+    ground = math.abs(vy) < C.gth and math.abs(pvy) < C.gth
+
+    local dyaw = 0
+    if pyaw then
+      dyaw = yaw - pyaw
+      while dyaw > 180 do dyaw = dyaw - 360 end
+      while dyaw < -180 do dyaw = dyaw + 360 end
+    end
+    sm_dyaw = sm_dyaw + (dyaw - sm_dyaw) * 0.3
+
+    if not ground then
+      if w_ground then
+        takeoff_y, apex_y, fallen, fall_pk = y, y, false, 0
+        peak_spd = math.min(raw_spd, 250)
+        take.x, take.y, take.z, take.spd = x, y, z, math.min(raw_spd, 250)
+        -- bhop streak
+        if now - land_t < 0.25 then streak = streak + 1 else streak = 1 end
+        if streak > best_streak then best_streak = streak end
+        t_takeoff, air_frames, sync_frames = now, 0, 0
+        if vy > 0.5 then KS.jump_t = now; jf_start(now, lp, yaw, vx, vz, vy) end
+      end
+      if raw_spd > peak_spd then peak_spd = raw_spd end
+      if y > apex_y then apex_y = y
+      elseif (apex_y - y) > 0.15 and vy < -0.5 then fallen = true end
+      if vy < fall_pk then fall_pk = vy end
+
+      air_frames = air_frames + 1
+      if math.abs(dyaw) > 0.45 and math.abs(dyaw) < 45 then
+        s_dir = (dyaw > 0) and 1 or -1
+        s_hold = now + 0.12
+        sync_frames = sync_frames + 1
+      elseif now > s_hold then
+        s_dir = 0
+      end
+    else
+      if not w_ground then
+        local jd = math.sqrt((x - take.x) ^ 2 + (z - take.z) ^ 2)
+        if jd > best_dist then best_dist = jd end
+        jstat = { pre = take.spd, peak = peak_spd, dist = jd, t = now, apex = apex_y - take.y }
+        land_t = now
+        last_air = now - t_takeoff
+        last_sync = (air_frames > 0) and (sync_frames / air_frames * 100) or 0
+      end
+      takeoff_y = y
+      peak_spd = math.min(raw_spd, 250)
+      if now > s_hold then s_dir = 0 end
+    end
+
+    -- vy history (last 0.15 s): needed to see a sudden loss of fall speed (eb) and a sustained flat slide (ps)
+    local VH = EV.vh
+    VH[#VH + 1] = { t = now, vy = vy }
+    while VH[1] and now - VH[1].t > 0.15 do table.remove(VH, 1) end
+    local pre_vy = 0                                  -- fastest fall BEFORE this frame
+    for i = 1, #VH - 1 do if VH[i].vy < pre_vy then pre_vy = VH[i].vy end end
+    if math.abs(vy) > 1.2 then EV.fast_t = now end    -- last time the player was really moving vertically
+
+    -- debug trace (graph on screen + log): vy history and event marks
+    DBG.h[#DBG.h + 1] = { t = now, vy = vy, spd = raw_spd }
+    while DBG.h[1] and now - DBG.h[1].t > 2.5 do table.remove(DBG.h, 1) end
+    while DBG.m[1] and now - DBG.m[1].t > 2.5 do table.remove(DBG.m, 1) end
+    local function mark(kind, txt)
+      DBG.m[#DBG.m + 1] = { t = now, k = kind }
+      if C.dbg_graph then print(string.format("[%.2f] %s | vy %.2f spd %d", now, txt, vy, rnd(raw_spd))) end
+    end
+
+    -- ===== Pixelsurf =====
+    -- Only positions are known, so a pixelsurf is recognised by its behaviour:
+    --  * recently in the air (real jump / fall), then vertical speed stays almost flat;
+    --  * sloped surf: small vy (gth..ps_vy) and speed above ps_minspd;
+    --  * flat surf (vy ~ 0, looks like ground): only when speed is HIGH (> ps_flat) and does NOT decay.
+    --    Ground has friction: a fast player standing on the ground loses ~8% speed per tick, a surfer does not.
+    EV.acc = EV.acc + (((vy - pvy) / dt) - EV.acc) * 0.5     -- сглаженное ускорение по вертикали
+    local avy = math.abs(vy)
+    local flat = avy <= C.gth
+    -- ps sensitivity 1..10 (5 = the plain sliders): higher = easier to trigger
+    EV.psf = 1 + (5 - (C.ps_sens or 5)) * 0.12
+    EV.e_vy, EV.e_minspd, EV.e_time = C.ps_vy / EV.psf, C.ps_minspd * EV.psf, C.ps_time * EV.psf
+    EV.e_flat = C.ps_flat * (1 + (5 - (C.ps_sens or 5)) * 0.04)
+    local air_ev = (now - EV.fast_t) < (0.9 + ((C.ps_sens or 5) - 5) * 0.1)
+    local ps_cand
+    if flat then ps_cand = C.ps_flat_on and raw_spd >= EV.e_flat
+    else ps_cand = avy <= EV.e_vy and raw_spd > EV.e_minspd and EV.acc > -0.55 * C.grav end
+    ps_cand = ps_cand and (is_ps or air_ev) and now > JF.mod_until
+    if ps_cand then
+      if EV.ps_n == 0 then EV.ps_spd0 = raw_spd end
+      EV.ps_n, EV.ps_miss, ps_t = EV.ps_n + 1, 0, ps_t + dt
+      local need = EV.e_time / 1000
+      if flat then need = math.max(need, 0.08) end
+      if flat and raw_spd < EV.ps_spd0 * 0.93 then
+        -- speed is decaying = ground friction = ordinary ground, not a surf
+        if is_ps then
+          is_ps, lock_yaw, lock_pitch = false, nil, nil
+          mark("x", "PS end: friction (ground)")
+        end
+        EV.ps_n, ps_t = 0, 0
+        EV.ps_dbg = "плоско, скорость падает (земля)"
+      elseif ps_t >= need then
+        if not is_ps and (now - EV.ps_last) > 0.3 then
+          is_ps, EV.ps_last = true, now
+          lock_yaw, lock_pitch = camera.get_angles()
+          save_ps_spot(x, y, z)
+          ps_count = ps_count + 1
+          EV.eb_pend = nil
+          fx_trigger_ps = true
+          EV.ps_dbg = string.format("PS #%d (%s)", ps_count, flat and "плоский" or "склон")
+          mark("p", "PS enter " .. (flat and "flat" or "slope"))
+          if C.notify and now - last_notify > 1 then cheat.notify("ps!"); last_notify = now end
+        end
+        if is_ps then
+          ps_anim, fall_pk, graze_t = 1.0, 0, 0
+          if C.ps_lock and lock_yaw and lock_pitch then
+            local cyaw, cpitch = camera.get_angles()
+            camera.set_angles(lerp_angle(cyaw, lock_yaw, lock_str), cpitch + (lock_pitch - cpitch) * lock_str)
+          end
+        end
+      end
+    else
+      EV.ps_n = 0
+      EV.ps_miss = EV.ps_miss + 1
+      if is_ps then
+        -- hysteresis: leave only after 3 bad frames in a row or a clear vertical break
+        if avy > EV.e_vy * 1.6 or EV.ps_miss >= 3 then
+          is_ps, ps_t, apex_y, fallen, lock_yaw, lock_pitch = false, 0, y, false, nil, nil
+          EV.ps_dbg = "ps закончился"
+          mark("x", "PS end")
+        end
+      else
+        ps_t, lock_yaw, lock_pitch = 0, nil, nil
+      end
+    end
+    if fx_trigger_ps then
+      fx_trigger_ps = false
+      if C.fx_on_ps then fx_trigger("ps", 0.6, x, y - ((cur_src == 3) and C.cam_h or 0), z) end
+    end
+
+    -- ===== Edgebug =====
+    -- The player clips an edge while falling: the game removes (most of) the fall speed although the
+    -- player did NOT land. Afterwards gravity starts the fall again from ~0, horizontal speed is kept.
+    -- 1) candidate: fast fall in the last 0.15 s (>= min_fall), fall speed has dropped by >= min_dv and
+    --    now is at most 40% of it (precise) / 50% (fast). No fall damage.
+    -- 2) confirm (<= 0.3 s): the fall ACCELERATES again (vy gets more negative like under gravity),
+    --    height keeps dropping, speed kept. A slide down a ramp (constant vy), a landing (stable ground),
+    --    a jump (height rises) or damage cancel it.
+    local g_acc = C.grav
+    local min_fall = 4.6 - sens * 0.3
+    local min_dv = 1.0 + (10 - sens) * 0.25
+    local keep = ((C.eb_mode == 2) and 0.5 or 0.4) + (sens - 5) * 0.04   -- sens 5 = old behaviour
+    local lost = vy - pre_vy                         -- how much fall speed disappeared
+    local Pd = EV.eb_pend
+    if not Pd then
+      if not ground and fallen and not is_ps and (now - last_eb) > C.eb_gap and hp >= php then
+        if pre_vy <= -min_fall and lost >= min_dv and vy >= pre_vy * keep then
+          EV.eb_pend = { t = now, y = y, spd = raw_spd, stable = 0, vy0 = vy, n = 0 }
+          EV.dbg = string.format("кандидат: падал %.1f -> vy %.1f", pre_vy, vy)
+          mark("c", "EB candidate pre " .. string.format("%.1f", pre_vy))
+        elseif pre_vy <= -min_fall and lost > 0.7 then
+          EV.dbg = string.format("мимо: падал %.1f, vy %.1f, потеряно %.1f (нужно >= %.1f и vy >= %.1f)",
+            pre_vy, vy, lost, min_dv, pre_vy * keep)
+        end
+      end
+    else
+      local age = now - Pd.t
+      if math.abs(vy) < C.gth then Pd.stable = Pd.stable + 1 else Pd.stable = 0 end
+      Pd.n = Pd.n + 1
+      if Pd.n == 1 then Pd.v1, Pd.t1 = vy, now end       -- первый кадр ПОСЛЕ кандидата (сам кандидат мог быть смазан ударом)
+      local why
+      if hp < php then why = "урон от падения (приземление)"
+      elseif is_ps then why = "это ps"
+      elseif (y - Pd.y) > 0.1 then why = "высота растёт (прыжок)"
+      elseif Pd.stable >= 3 and (Pd.y - y) < 0.03 then why = "стабильная земля (приземление)"
+      elseif age > 0.3 + (sens - 5) * 0.02 then why = "падение не ускорилось за 0.3 с (скольжение / рампа)" end
+      if why then
+        EV.eb_pend = nil
+        EV.dbg = "отмена: " .. why
+        mark("r", "EB cancel: " .. why)
+      else
+        local ok
+        if C.eb_mode == 2 then
+          ok = age >= 0.035 and Pd.stable < 2 and (y - Pd.y) < 0.04 and raw_spd >= Pd.spd * 0.5
+        else
+          -- падение снова ускоряется как под гравитацией (скольжение по рампе = постоянная vy, не eb)
+          local acc = (Pd.n >= 3) and ((vy - Pd.v1) / math.max(now - Pd.t1, 0.001)) or 0
+          ok = Pd.n >= 3 and acc <= -(0.4 - (sens - 5) * 0.03) * g_acc and acc >= -3 * g_acc and (Pd.y - y) > 0.03 and vy < -0.2
+            and dist > 0.01 and raw_spd >= Pd.spd * 0.6
+        end
+        if ok then
+          EV.eb_pend = nil
+          eb_anim, last_eb, fall_pk, fallen = 1.0, now, 0, false
+          eb_count = eb_count + 1
+          EV.dbg = "EB #" .. eb_count
+          mark("e", "EB #" .. eb_count)
+          local feet = (cur_src == 3) and C.cam_h or 0
+          fx_trigger("eb", 1, x, y - feet, z)
+          if C.notify and now - last_notify > 1 then cheat.notify("eb!"); last_notify = now end
+        end
+      end
+    end
+    if ground and not is_ps then
+      fall_pk, fallen, graze_t, lock_yaw, lock_pitch = 0, false, 0, nil, nil
+    end
+    w_ground, pvy = ground, vy
+
+    -- trail (3D)
+    if C.trail_on then
+      local last = trail[#trail]
+      if (not last) or ((x - last.x) ^ 2 + (z - last.z) ^ 2 + (y - last.y) ^ 2) > 0.0025 then
+        trail[#trail + 1] = { x = x, y = y, z = z, t = now }
+      end
+    end
+  end
+  while trail[1] and (now - trail[1].t) > 1.2 do table.remove(trail, 1) end
+
+  -- speed history for graph
+  if now - hist_t >= 0.05 then
+    hist_t = now
+    hist[#hist + 1] = vis_spd
+    if #hist > 50 then table.remove(hist, 1) end
+  end
+  -- floating delta
+  if now - delta_t >= 0.25 then
+    local d = vis_spd - delta_ref
+    if math.abs(d) >= 2 then delta_show = { d = d, t = now } end
+    delta_ref, delta_t = vis_spd, now
+  end
+
+  ks_update(dt, now, lp, yaw, vx, vz, ground)
+  jf_update(dt, now, lp, ground, dup, vx, vz, vy)
+  HIT.update(now, lp)
+  eb_anim = math.max(0, eb_anim - dt * 1.1)
+  if not is_ps then ps_anim = math.max(0, ps_anim - dt * 1.3) end
+  blue_amt = approach(blue_amt, (now < rising_until) and 1 or 0, dt, 0.08, C.fade_t)
+  l_amt = approach(l_amt, (s_dir == -1) and 1 or 0, dt, 0.06, C.fade_t)
+  r_amt = approach(r_amt, (s_dir == 1) and 1 or 0, dt, 0.06, C.fade_t)
+
+  if not dup then px, py, pz, php, pyaw, pt = x, y, z, hp, yaw, now end
+
+  if not editor then
+    ui.label("dbg", "Источник: " .. ((cur_src == 3) and "камера" or "игрок") ..
+      " | vy: " .. string.format("%.3f", vy_now) ..
+      " | воздух: " .. tostring(not ground) ..
+      " | скорость: " .. rnd(raw_spd) ..
+      " | маркер: " .. land_why)
+    ui.label("dbg_eb", "eb: " .. EV.dbg)
+    ui.label("dbg_ps", "ps: " .. EV.ps_dbg)
+  end
+end
+
+-- ---------- draw helpers ----------
+local function T(x, y, s, r, g, b, a, sc, center)
+  sc = clamp(sc, 0.5, 6)
+  a = math.floor(a * (C.alpha or 100) / 100)
+  if C.shadow then draw.text(x + 1.5, y + 1.5, s, 0, 0, 0, math.floor(a * 0.85), sc, center) end
+  draw.text(x, y, s, r, g, b, a, sc, center)
+end
+
+local function frame(i, cx, cy, w, h)
+  if not editor then return end
+  local sel = (C.ed_el == i)
+  local on = pos[i].on
+  local r, g, b = 255, 200, 60
+  if sel then r, g, b = 90, 255, 140 end
+  if not on then r, g, b = 150, 150, 150 end
+  draw.rect(cx - w / 2, cy - h / 2, w, h, r, g, b, sel and 240 or 140, false, 3, sel and 2.5 or 1)
+  draw.text(cx, cy - h / 2 - 11, EL_NAMES[i] .. (on and "" or " (скрыт)"), r, g, b, 230, 0.7, true)
+end
+
+local function place(i)
+  local p = pos[i]
+  return p.x, p.y, (p.s / 100) * (C.gscale / 100), p.on
+end
+
+local function ground_ring(wx, fy, wz, r, cr, cg, cb2, ca, th)
+  local N = 24
+  local lx, ly, lon
+  for i = 0, N do
+    local a = (i / N) * 6.2831853
+    local sx, sy, on = draw.world_to_screen(wx + math.cos(a) * r, fy, wz + math.sin(a) * r)
+    if i > 0 and on and lon and sx and lx then draw.line(lx, ly, sx, sy, cr, cg, cb2, ca, th) end
+    lx, ly, lon = sx, sy, on
+  end
+end
+
+local function ground_square(wx, fy, wz, r, cr, cg, cb2, ca, th)
+  local pts = { { -r, -r }, { r, -r }, { r, r }, { -r, r }, { -r, -r } }
+  local lx, ly, lon
+  for i = 1, #pts do
+    local sx, sy, on = draw.world_to_screen(wx + pts[i][1], fy, wz + pts[i][2])
+    if i > 1 and on and lon and sx and lx then draw.line(lx, ly, sx, sy, cr, cg, cb2, ca, th) end
+    lx, ly, lon = sx, sy, on
+  end
+end
+
+local function marker(lx, floor_y, lz, rad, r, g, b, a, shape)
+  if shape == 3 then
+    ground_square(lx, floor_y + 0.02, lz, rad, 0, 0, 0, math.floor(a * 0.6), 3.2)
+    ground_square(lx, floor_y + 0.02, lz, rad, r, g, b, a, 2)
+    ground_square(lx, floor_y + 0.02, lz, rad * 0.45, r, g, b, math.floor(a * 0.8), 1.4)
+  else
+    ground_ring(lx, floor_y + 0.02, lz, rad, 0, 0, 0, math.floor(a * 0.6), 3.2)
+    ground_ring(lx, floor_y + 0.02, lz, rad, r, g, b, a, 2)
+    ground_ring(lx, floor_y + 0.02, lz, rad * 0.45, r, g, b, math.floor(a * 0.8), 1.4)
+  end
+end
+
+local function draw_landing(now)
+  land_why = "-"
+  if not px then land_why = "нет позиции" return end
+  local feet = (cur_src == 3) and C.cam_h or 0
+
+  if C.land_mode <= 1 then land_why = "выключен" return end
+  if ground then land_why = "на земле (подними порог/проверь vy)" return end
+
+  local g_acc = C.grav
+  local floor_y = takeoff_y - feet
+  local dy = math.max(py - takeoff_y, 0)
+  local disc = vy * vy + 2 * g_acc * dy
+  local t_land = (vy + math.sqrt(disc)) / g_acc
+  if not (t_land > 0.03 and t_land < 2.5) then
+    land_why = "t=" .. string.format("%.2f", t_land) .. " вне 0.03-2.5 (смени гравитацию)"
+    return
+  end
+  land_why = "рисую, t=" .. string.format("%.2f", t_land)
+
+  local lx, lz = px + vx * t_land, pz + vz * t_land
+  local r, g, b = 245, 245, 245
+  if fallen then r, g, b = mixc(1, 245, 245, 245) end
+  local pulse = 0.6 + 0.4 * (math.sin(now * 6) + 1) / 2
+  local a = math.floor(235 * pulse * (C.alpha / 100))
+
+  if C.land_traj then
+    local lastx, lasty, laston
+    for k = 0, 10 do
+      local t = t_land * k / 10
+      local sx, sy, on = draw.world_to_screen(px + vx * t, py + vy * t - 0.5 * g_acc * t * t, pz + vz * t)
+      if k > 0 and on and laston and sx and lastx then
+        draw.line(lastx, lasty, sx, sy, r, g, b, math.floor(a * 0.55), 1.5)
+      end
+      lastx, lasty, laston = sx, sy, on
+    end
+  end
+
+  marker(lx, floor_y, lz, C.land_r, r, g, b, a, C.land_mode + 0)
+  local sx, sy, on = draw.world_to_screen(lx, floor_y + 0.02, lz)
+  if on and sx then
+    draw.circle(sx, sy, 3, r, g, b, a, true)
+    if C.land_pillar then
+      local tx, ty, ton = draw.world_to_screen(lx, floor_y + 1.2, lz)
+      if ton and tx then draw.line(sx, sy, tx, ty, r, g, b, math.floor(a * 0.7), 1.6) end
+    end
+    if C.land_dist then
+      local d = math.sqrt((lx - px) ^ 2 + (lz - pz) ^ 2)
+      T(sx, sy + 12, string.format("%.1fm", d), r, g, b, 230, 0.8, true)
+    end
+  end
+end
+
+local function draw_bar(sx, sy, sc, now)
+  local style = C.bar_style or 1
+  if style <= 1 then return end
+  local bw = C.bar_w * sc
+  local bh = (C.bar_thick or 5) * sc
+  local range = 400
+  if C.bar_auto then range = math.max(300, max_seen) end
+  local fill = clamp(vis_spd / range, 0, 1)
+  local br, bg, bb = mixc(math.max(blue_amt, 0.35), 245, 245, 245)
+  local show_bar = (style == 2 or style == 4 or style == 5)
+  local show_wave = (style == 3 or style == 5)
+
+  if show_bar then
+    if style == 4 then
+      local n = 20
+      local lit = math.floor(fill * n + 0.5)
+      local sw = bw / n
+      for i = 1, n do
+        local on = i <= lit
+        local rr, gg, bb2 = 255, 255, 255
+        if on then rr, gg, bb2 = br, bg, bb end
+        draw.rect(sx - bw / 2 + (i - 1) * sw + 1, sy - bh, sw - 2,
+          bh * 2, rr, gg, bb2, on and 235 or 45, true, 1)
+      end
+    else
+      draw.rect(sx - bw / 2, sy - bh / 2, bw, bh, 0, 0, 0, 150, true, 2)
+      draw.rect(sx - bw / 2, sy - bh / 2, math.max(2, bw * fill), bh,
+        br, bg, bb, 235, true, 2)
+    end
+  end
+
+  if show_wave then
+    local n = 40
+    local amp = (C.wave_amp or 10) * sc * (0.25 + fill * 0.75)
+    local phase = now * ((C.wave_rate or 12) * (0.25 + fill))
+    local lx, ly
+    for i = 0, n do
+      local x = sx - bw / 2 + bw * i / n
+      local y = sy + math.sin(phase + i * 0.42) * amp
+      if lx then
+        local alpha = math.floor(90 + 150 * fill)
+        draw.line(lx, ly, x, y, br, bg, bb, alpha, 2 * sc)
+      end
+      lx, ly = x, y
+    end
+  end
+end
+
+-- отладочный график vy (последние 2.5 с): линия vy, нулевая линия, пороги ps, метки событий
+local function draw_dbg_graph(w, h)
+  if not C.dbg_graph then return end
+  local H = DBG.h
+  if #H < 3 then return end
+  local gw, gh = 300, 110
+  local gx, gy = 30, math.floor(h / 2 - gh / 2)
+  local now = cheat.time()
+  local lo, hi = -10, 4                                   -- vy diapazon
+  local function Y(v) return gy + gh - gh * clamp((v - lo) / (hi - lo), 0, 1) end
+  local function Xt(t) return gx + gw * (1 - (now - t) / 2.5) end
+  draw.rect(gx, gy, gw, gh, 0, 0, 0, 150, true, 3)
+  draw.line(gx, Y(0), gx + gw, Y(0), 255, 255, 255, 90, 1)
+  draw.line(gx, Y(EV.e_vy or C.ps_vy), gx + gw, Y(EV.e_vy or C.ps_vy), 90, 200, 255, 70, 1)
+  draw.line(gx, Y(-(EV.e_vy or C.ps_vy)), gx + gw, Y(-(EV.e_vy or C.ps_vy)), 90, 200, 255, 70, 1)
+  draw.line(gx, Y(-(4.6 - C.eb_sens * 0.3)), gx + gw, Y(-(4.6 - C.eb_sens * 0.3)), 255, 200, 60, 70, 1)
+  local step = math.max(1, math.floor(#H / 70))
+  local lx, ly
+  for i = 1, #H, step do
+    local p = H[i]
+    local x, yy = Xt(p.t), Y(p.vy)
+    if lx then draw.line(lx, ly, x, yy, 120, 255, 160, 230, 1.6) end
+    lx, ly = x, yy
+  end
+  local cols = { c = { 255, 220, 80 }, e = { 90, 255, 130 }, r = { 255, 90, 90 }, p = { 90, 190, 255 }, x = { 170, 170, 180 } }
+  for _, m in ipairs(DBG.m) do
+    local c = cols[m.k] or cols.x
+    local x = Xt(m.t)
+    draw.line(x, gy, x, gy + gh, c[1], c[2], c[3], 200, 2)
+  end
+  draw.text(gx + 4, gy + 4, string.format("vy %.2f  spd %d", vy_now, rnd(raw_spd)), 255, 255, 255, 230, 0.7)
+  draw.text(gx + 4, gy + gh + 4, "жёлт=кандидат eb  зел=EB  красн=отмена  син=PS", 200, 200, 210, 200, 0.6)
+  draw.text(gx + 4, gy + gh + 16, "eb: " .. EV.dbg, 255, 220, 120, 230, 0.6)
+  draw.text(gx + 4, gy + gh + 28, "ps: " .. EV.ps_dbg, 120, 200, 255, 230, 0.6)
+end
+
+-- ---------- Keystrokes / LongJump / MiniJump: drawing ----------
+local function ks_origin(w, h)
+  local a = C.ks_anchor or 1
+  if a == 2 then return w * 0.93, h * 0.5
+  elseif a == 3 then return w * 0.5, h * 0.80
+  elseif a == 4 then return w * 0.09, h * 0.82
+  elseif a == 5 then return w * 0.91, h * 0.82
+  elseif a == 6 then return w * 0.09, h * 0.2
+  elseif a == 7 then return w * (C.ks_px or 7) / 100, h * (C.ks_py or 50) / 100 end
+  return w * 0.07, h * 0.5
+end
+
+local function ks_pressed_color()
+  local m = C.ks_col or 1
+  if m == 2 then return 255, 255, 255
+  elseif m == 3 then return 70, 255, 110
+  elseif m == 4 then return 255, 70, 70
+  elseif m == 5 then return 170, 110, 255
+  elseif m == 6 then return 255, 215, 60
+  elseif m == 7 then return C.ks_cr or 255, C.ks_cg or 120, C.ks_cb or 40 end
+  local ac = ACCENTS[C.accent or 1]
+  return ac[1], ac[2], ac[3]
+end
+
+-- P: параметры внешнего вида, считаются один раз за кадр в ks_draw
+local function ks_key(cx, cy, kw, kh, label, amt, sc, al, P)
+  local x, y = cx - kw / 2, cy - kh / 2
+  local rd = P.round * sc
+  draw.rect(x, y, kw, kh, P.bgr, P.bgg, P.bgb, math.floor(P.bga * al), true, rd)
+  local tr, tg, tb
+  if P.style == 1 then
+    if amt > 0.01 then draw.rect(x, y, kw, kh, P.pr, P.pg, P.pb, math.floor(215 * amt * al), true, rd) end
+    draw.rect(x, y, kw, kh, 255, 255, 255, math.floor((42 + 150 * amt) * al), false, rd, P.line)
+    tr, tg, tb = lerp(P.tr, P.ptx, amt), lerp(P.tg, P.ptx, amt), lerp(P.tb, P.ptx, amt)
+  else
+    local lr, lg, lb = lerp(255, P.pr, amt), lerp(255, P.pg, amt), lerp(255, P.pb, amt)
+    draw.rect(x, y, kw, kh, lr, lg, lb, math.floor((70 + 185 * amt) * al), false, rd, P.line * (1 + amt))
+    tr, tg, tb = lerp(P.tr, P.pr, amt), lerp(P.tg, P.pg, amt), lerp(P.tb, P.pb, amt)
+  end
+  draw.text(cx, cy, label, tr, tg, tb, math.floor(255 * al), 0.85 * sc * P.txt, true)
+end
+
+local function ks_draw(w, h, now)
+  if not C.ks_on or REC.playing() then return end
+  local sc = (C.ks_scale or 100) / 100
+  local al = (C.ks_alpha or 100) / 100
+  local pr, pg, pb = ks_pressed_color()
+  local P = {
+    pr = pr, pg = pg, pb = pb,
+    bgr = C.ks_bgr or 15, bgg = C.ks_bgg or 18, bgb = C.ks_bgb or 28, bga = C.ks_bga or 130,
+    tr = C.ks_tr or 235, tg = C.ks_tg or 235, tb = C.ks_tb or 240,
+    -- на светлой заливке буквы тёмные
+    ptx = ((0.3 * pr + 0.59 * pg + 0.11 * pb) > 170) and 15 or 255,
+    round = C.ks_round or 6, line = C.ks_line or 1.5, style = C.ks_style or 1, txt = (C.ks_txt or 100) / 100,
+  }
+  local u, g = 38 * sc, (C.ks_gap or 5) * sc
+  local step = u + g
+  local ox, oy = ks_origin(w, h)
+  ox, oy = ox + (C.ks_x or 0), oy + (C.ks_y or 0)
+  ks_key(ox, oy - step, u, u, "W", KS.w, sc, al, P)
+  ks_key(ox - step, oy, u, u, "A", KS.a, sc, al, P)
+  ks_key(ox, oy, u, u, "S", KS.s, sc, al, P)
+  ks_key(ox + step, oy, u, u, "D", KS.d, sc, al, P)
+  local bottom = false
+  if C.ks_show_ctrl and C.ks_show_space then
+    ks_key(ox - step, oy + step, u, u, "CTRL", KS.crh, sc, al, P)
+    ks_key(ox + step / 2, oy + step, 2 * u + g, u, "SPACE", KS.jmp, sc, al, P)
+    bottom = true
+  elseif C.ks_show_space then
+    ks_key(ox, oy + step, 3 * u + 2 * g, u, "SPACE", KS.jmp, sc, al, P)
+    bottom = true
+  elseif C.ks_show_ctrl then
+    ks_key(ox, oy + step, 3 * u + 2 * g, u, "CTRL", KS.crh, sc, al, P)
+    bottom = true
+  end
+
+  -- статус функций под клавишами: ярче, пока функция реально работает
+  if C.lj_fn or C.mj_fn then
+    local parts = {}
+    if C.lj_fn then parts[#parts + 1] = string.format("LJ x%.1f", C.lj_boost or 1.5) end
+    if C.mj_fn then parts[#parts + 1] = string.format("MJ %.2fm", C.mj_h or 0.45) end
+    local act = now < JF.mod_until
+    local r, g2, b = 200, 205, 220
+    if act then r, g2, b = pr, pg, pb end
+    T(ox, oy + (bottom and step or 0) + u / 2 + 16 * sc, table.concat(parts, "  |  "), r, g2, b, (act and 255 or 170) * al, 0.85 * sc, true)
+  end
+end
+
+local function lj_draw(w, h, now)
+  local L = JF.last
+  if not (C.lj_toast and L) then return end
+  local age = now - L.t
+  if age > 2.5 then return end
+  local fade = clamp(1 - (age - 1.8) / 0.7, 0, 1)
+  local pop = 1 + math.max(0, 0.3 - age) * 1.2
+  local sc = (C.lj_scale or 100) / 100
+  local ac = ACCENTS[C.accent or 1]
+  if L.lj then
+    T(w / 2, h * 0.30, string.format("LONGJUMP  +%.2f m", L.extra), ac[1], ac[2], ac[3], 255 * fade, 1.9 * sc * pop, true)
+  end
+  if L.mj then
+    T(w / 2, h * 0.30 + (L.lj and 34 * sc or 0), "MINIJUMP", 255, 195, 90, 255 * fade, 1.9 * sc * pop, true)
+  end
+end
+
+-- ---------- карточки со статистикой: подпись сверху, значение снизу ----------
+local UI = {}
+-- cells = { { подпись, значение, r, g, b }, ... }; фиксированные колонки, поэтому ширина текста не нужна
+function UI.card(x, y, sc, cells, al)
+  local n = #cells
+  if n == 0 then return end
+  al = al or 1
+  local cw = 56 * sc
+  local pw, ph = n * cw + 14 * sc, 36 * sc
+  draw.rect(x - pw / 2, y - ph / 2, pw, ph, 10, 12, 20, math.floor(120 * al), true, 7 * sc)
+  draw.rect(x - pw / 2, y - ph / 2, pw, ph, 255, 255, 255, math.floor(26 * al), false, 7 * sc, 1)
+  local x0 = x - (n * cw) / 2 + cw / 2
+  for i, c in ipairs(cells) do
+    local cx_ = x0 + (i - 1) * cw
+    T(cx_, y - 8 * sc, c[1], 150, 158, 180, 230 * al, 0.62 * sc, true)
+    T(cx_, y + 7 * sc, c[2], c[3], c[4], c[5], 250 * al, 0.95 * sc, true)
+    if i < n then
+      local lx = x0 + (i - 0.5) * cw
+      draw.line(lx, y - 10 * sc, lx, y + 10 * sc, 255, 255, 255, math.floor(22 * al), 1)
+    end
+  end
+end
+
+local function draw_all()
+  if CR.bad then return end
+  if C.mv_on == nil then return end
+  if not game.in_match() or not C.mv_on then return end
+  local now = cheat.time()
+  local w, h = draw.screen_size()
+  local cx, cy_center = w / 2, h / 2
+
+  -- editor grid
+  if editor and ST.ed_grid then
+    for gx = 0, w, 100 do draw.line(gx, 0, gx, h, 255, 255, 255, 22, 1) end
+    for gy = 0, h, 100 do draw.line(0, gy, w, gy, 255, 255, 255, 22, 1) end
+    draw.line(cx, 0, cx, h, 255, 200, 60, 70, 1)
+    draw.line(0, cy_center, w, cy_center, 255, 200, 60, 70, 1)
+  end
+
+  -- edgebug effects: edge glow + ring now, particles at the very end of draw_all
+  fx_draw(w, h, "bg")
+
+  -- screen-edge glow at high speed
+  if C.glow_on then
+    local g = clamp((vis_spd - 250) / 200, 0, 1)
+    if g > 0.02 then
+      local r, gg, b = mixc(1, 245, 245, 245)
+      edge_glow(w, h, r, gg, b, g, 30, 0.5)
+    end
+  end
+
+  -- 3D pixel spots (beam + marker, see fx.ps_draw)
+  fx.ps_draw(px, py, pz, now)
+
+  -- 3D trail
+  if C.trail_on and #trail > 1 then
+    local feet = (cur_src == 3) and C.cam_h or 0
+    local lx, ly, lon
+    local r, g, b = mixc(1, 245, 245, 245)
+    for i = 1, #trail do
+      local p = trail[i]
+      local sx, sy, on = draw.world_to_screen(p.x, p.y - feet + 0.05, p.z)
+      if i > 1 and on and lon and sx and lx then
+        local a = math.floor(220 * (1 - (now - p.t) / 1.2))
+        if a > 0 then draw.line(lx, ly, sx, sy, r, g, b, a, 2) end
+      end
+      lx, ly, lon = sx, sy, on
+    end
+  end
+
+  draw_landing(now)
+
+  -- 1: speed numbers
+  local ox, oy, sc, on_el = place(1)
+  local sx, sy = cx + ox, cy_center + oy
+  local v_now = rnd(vis_spd)
+  local v_show = ground and math.min(v_now, 250) or v_now
+  local v_cap = ground and math.min(v_now, 250) or rnd(peak_spd)
+  local vel_str = (C.vel_mode == 1) and tostring(v_show)
+    or string.format("%d (%d)", v_show, math.min(v_cap, 250))
+  if C.show_spd and on_el then
+    local r, g, b = 245, 245, 245
+    if C.col_mode == 1 then
+      r, g, b = mixc(blue_amt, 245, 245, 245)
+    elseif C.col_mode == 3 then
+      r, g, b = mixc(clamp((vis_spd - 250) / 150, 0, 1), 245, 245, 245)
+    end
+    T(sx, sy, vel_str, r, g, b, 245, 1.35 * sc, true)
+  end
+  frame(1, sx, sy, 130 * sc, 26 * sc)
+
+  -- 2: L / R
+  ox, oy, sc, on_el = place(2)
+  sx, sy = cx + ox, cy_center + oy
+  if C.lr_on and on_el then
+    local off_x = ((C.vel_mode == 1) and 38 or 58) * sc
+    local lr, lg, lb = mixc(l_amt, 235, 235, 240)
+    local rr, rg, rb = mixc(r_amt, 235, 235, 240)
+    T(sx - off_x, sy + 1, "L", lr, lg, lb, lerp(120, 255, l_amt), 1.1 * sc, true)
+    T(sx + off_x, sy + 1, "R", rr, rg, rb, lerp(120, 255, r_amt), 1.1 * sc, true)
+  end
+  frame(2, sx, sy, 150 * sc, 24 * sc)
+
+  -- 3: eb / ps
+  ox, oy, sc, on_el = place(3)
+  sx, sy = cx + ox, cy_center + oy
+  if C.ebps_on and on_el then
+    local er, eg, eb_c = mixc(eb_anim, 240, 240, 240)
+    local pr, pg, pb = mixc(ps_anim, 240, 240, 240)
+    if (C.panel_st or 1) == 2 then
+      T(sx - 26 * sc, sy - eb_anim * 3, C.cnt_on and ("eb " .. eb_count) or "eb", er, eg, eb_c, 245, 1.2 * sc, true)
+      T(sx + 26 * sc, sy - ps_anim * 3, C.cnt_on and ("ps " .. ps_count) or "ps", pr, pg, pb, 245, 1.2 * sc, true)
+    else
+      UI.card(sx, sy, sc * 0.9, {
+        { "EDGEBUG", C.cnt_on and tostring(eb_count) or "-", er, eg, eb_c },
+        { "PIXELSURF", C.cnt_on and tostring(ps_count) or "-", pr, pg, pb },
+      }, 1)
+    end
+  end
+  frame(3, sx, sy, 110 * sc, 22 * sc)
+
+  -- 4: jump height
+  ox, oy, sc, on_el = place(4)
+  sx, sy = cx + ox, cy_center + oy
+  if C.jump_h_on and on_el and not ground and py and (py - takeoff_y) > 0.05 then
+    T(sx, sy, string.format("+%.2fm", py - takeoff_y), 130, 235, 255, 235, 0.9 * sc, true)
+  end
+  frame(4, sx, sy, 70 * sc, 18 * sc)
+
+  -- 5: jump stats
+  ox, oy, sc, on_el = place(5)
+  sx, sy = cx + ox, cy_center + oy
+  if C.jstat_on and on_el and jstat and (now - jstat.t) < 4 then
+    local fade = clamp(1 - (now - jstat.t - 3) / 1, 0, 1)
+    if (C.panel_st or 1) == 2 then
+      local s = string.format("Pre %d | Gain %+d | %.1fm | H %.2f | best %.1f",
+        rnd(jstat.pre), rnd(jstat.peak - jstat.pre), jstat.dist, jstat.apex or 0, best_dist)
+      T(sx, sy, s, 205, 215, 255, 235 * fade, 0.9 * sc, true)
+    else
+      local gain = rnd(jstat.peak - jstat.pre)
+      local gr, gg, gb = 240, 242, 250
+      if gain > 0 then gr, gg, gb = mixc(1, 245, 245, 245) elseif gain < 0 then gr, gg, gb = 255, 120, 120 end
+      UI.card(sx, sy, sc, {
+        { "PRE", tostring(rnd(jstat.pre)), 240, 242, 250 },
+        { "GAIN", string.format("%+d", gain), gr, gg, gb },
+        { "DIST", string.format("%.1f m", jstat.dist), 240, 242, 250 },
+        { "HEIGHT", string.format("%.2f", jstat.apex or 0), 240, 242, 250 },
+        { "BEST", string.format("%.1f m", best_dist), 240, 242, 250 },
+      }, fade)
+    end
+  end
+  frame(5, sx, sy, 300 * sc, 18 * sc)
+
+  -- 6: speed bar / wave / segments
+  ox, oy, sc, on_el = place(6)
+  sx, sy = cx + ox, cy_center + oy
+  if C.show_spd and on_el then draw_bar(sx, sy, sc, now) end
+  frame(6, sx, sy, C.bar_w * sc, 24 * sc)
+
+  -- 7: speed graph
+  ox, oy, sc, on_el = place(7)
+  sx, sy = cx + ox, cy_center + oy
+  local gw, gh = 140 * sc, 44 * sc
+  if C.graph_on and on_el and #hist > 2 then
+    local mx = 250
+    for i = 1, #hist do if hist[i] > mx then mx = hist[i] end end
+    draw.rect(sx - gw / 2, sy - gh / 2, gw, gh, 0, 0, 0, 90, true, 3)
+    local r, g, b = mixc(math.max(blue_amt, 0.4), 245, 245, 245)
+    local lx, ly
+    for i = 1, #hist do
+      local x = sx - gw / 2 + gw * (i - 1) / 49
+      local y = sy + gh / 2 - gh * clamp(hist[i] / mx, 0, 1)
+      if lx then draw.line(lx, ly, x, y, r, g, b, 230, 1.6) end
+      lx, ly = x, y
+    end
+  end
+  frame(7, sx, sy, gw, gh)
+
+  -- 8: info block (bhop / sync / air)
+  ox, oy, sc, on_el = place(8)
+  sx, sy = cx + ox, cy_center + oy
+  if on_el then
+    local parts, cells = {}, {}
+    if C.bhop_on and streak >= 2 and (now - land_t) < 2 then
+      parts[#parts + 1] = "Bhop x" .. streak .. " (best " .. best_streak .. ")"
+      cells[#cells + 1] = { "BHOP", "x" .. streak, 240, 242, 250 }
+    end
+    if C.sync_on then
+      local sp = (not ground and air_frames > 3) and (sync_frames / air_frames * 100) or last_sync
+      if sp and sp > 0 then
+        parts[#parts + 1] = string.format("Sync %d%%", rnd(sp))
+        cells[#cells + 1] = { "SYNC", string.format("%d%%", rnd(sp)), 240, 242, 250 }
+      end
+    end
+    if C.air_on then
+      local at = (not ground) and (now - t_takeoff) or last_air
+      if at and at > 0 then
+        parts[#parts + 1] = string.format("Air %.2fs", at)
+        cells[#cells + 1] = { "AIR", string.format("%.2fs", at), 240, 242, 250 }
+      end
+    end
+    if (C.panel_st or 1) == 2 then
+      if #parts > 0 then T(sx, sy, table.concat(parts, "  |  "), 200, 215, 255, 235, 0.9 * sc, true) end
+    else
+      UI.card(sx, sy, sc, cells, 1)
+    end
+  end
+  frame(8, sx, sy, 300 * sc, 18 * sc)
+
+  -- 9: reserved empty layout slot (movement arrow removed)
+  ox, oy, sc, on_el = place(9)
+  sx, sy = cx + ox, cy_center + oy
+  frame(9, sx, sy, 1, 1)
+
+  -- 10: turn gauge
+  ox, oy, sc, on_el = place(10)
+  sx, sy = cx + ox, cy_center + oy
+  if C.gauge_on and on_el then
+    local gw2 = 150 * sc
+    draw.rect(sx - gw2 / 2, sy - 2 * sc, gw2, 4 * sc, 255, 255, 255, 60, true, 2)
+    draw.rect(sx - 1, sy - 6 * sc, 2, 12 * sc, 255, 255, 255, 140, true)
+    local ind = clamp(sm_dyaw * 12, -gw2 / 2, gw2 / 2)
+    local act = (math.abs(sm_dyaw) > 0.3)
+    local r, g, b = 245, 245, 245
+    if act then r, g, b = mixc(1, 245, 245, 245) end
+    draw.rect(sx + ind - 3 * sc, sy - 7 * sc, 6 * sc, 14 * sc, r, g, b, 240, true, 2)
+  end
+  frame(10, sx, sy, 160 * sc, 18 * sc)
+
+  -- 11: floating speed delta
+  ox, oy, sc, on_el = place(11)
+  sx, sy = cx + ox, cy_center + oy
+  if C.delta_on and on_el and delta_show and (now - delta_show.t) < 1 then
+    local f = (now - delta_show.t)
+    local a = math.floor(240 * (1 - f))
+    local d = delta_show.d
+    local r, g, b = 235, 235, 240
+    if d > 0 then r, g, b = mixc(1, 245, 245, 245) end
+    T(sx, sy - f * 22, string.format("%+d", rnd(d)), r, g, b, a, 1.0 * sc, true)
+  end
+  frame(11, sx, sy, 60 * sc, 22 * sc)
+
+  ks_draw(w, h, now)
+  lj_draw(w, h, now)
+  AS.draw(w, h)
+  HIT.draw(w, h, now)
+
+  -- eb particles: lowest priority of the HUD, use only the leftover budget
+  fx_draw(w, h, "parts")
+
+  -- отладка eb / ps (по желанию)
+  local keep_cap = DB.cap
+  DB.cap = math.min(keep_cap, DB.used + 120)
+  draw_dbg_graph(w, h)
+  DB.cap = keep_cap
+end
+
+local errs = {}
+local diag = { ticks = 0, err = (not rec_ok) and ("REC load: " .. tostring(rec_e)) or nil, t0 = cheat.time() }
+local function guarded(name, fn)
+  return function()
+    local ok, err = pcall(fn)
+    if not ok then
+      diag.err = name .. ": " .. tostring(err)
+      if errs[name] ~= err then
+        errs[name] = err
+        print("ERROR [" .. name .. "]: " .. tostring(err))
+      end
+    end
+  end
+end
+
+-- диагностика прямо на экране: первые 20 секунд, и всегда если есть ошибка
+local function draw_diag()
+  local age = cheat.time() - diag.t0
+  if age > 5 and not (diag.err or S.rec_err) then return end
+  local _, h = draw.screen_size()
+  local s = "DEMIAWARE v5 | ticks " .. diag.ticks .. " | match " .. tostring(game.in_match()) .. " | rec " .. (rec_ok and "ok" or "FAIL")
+  draw.text(20, h * 0.45, s, 255, 255, 255, 230, 1)
+  local e = diag.err or S.rec_err
+  if e then draw.text(20, h * 0.45 + 22, string.sub("ERR " .. e, 1, 200), 255, 90, 90, 255, 1) end
+end
+
+local g_hud, g_rec = guarded("hud", draw_all), guarded("rec", REC.draw)
+local g_wel, g_dg = guarded("welcome", draw_welcome), guarded("diag", draw_diag)
+local g_tick = guarded("tick", tick)
+local function on_tick_main()
+  diag.ticks = diag.ticks + 1
+  CR.tn = CR.tn + 1
+  if not CR.verify(cheat.time()) then return end
+  g_tick()
+end
+local function on_draw_main()
+  DB.used, DB.cap = 0, 508          -- new frame: fresh command budget
+  if CR.bad then
+    local lw, lh = draw.screen_size()
+    draw.text(lw / 2, lh / 2, "Credits were modified. Script locked. Use the original file.", 255, 90, 90, 255, 1.4, true)
+    return
+  end
+  g_hud(); g_rec()
+  if not rec_ok then g_wel() end   -- иначе надпись показывает приветствие рекордера
+  DB.cap = 512                      -- diagnostics + watermark use the reserved commands
+  g_dg()
+  local ok_w, ww, wh = pcall(draw.screen_size)
+  if ok_w and ww then
+    local txt = CR.text()
+    CR.dn = CR.dn + 1
+    draw.text(ww - 109, wh - 18, txt, 0, 0, 0, 150, 0.85, true)       -- shadow (centered text: no right align in API)
+    draw.text(ww - 110, wh - 19, txt, 235, 235, 245, 170, 0.85, true)
+  end
+end
+cheat.on("tick", on_tick_main)
+cheat.on("draw", on_draw_main)
+cheat.notify("welcome to demiaware")
+print("DEMIAWARE: Movement HUD v5 + Recorder loaded")
